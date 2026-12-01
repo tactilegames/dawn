@@ -529,6 +529,12 @@ bool Texture::CanCacheFramebuffers() const {
     if (mDefaultFramebufferAlias != nullptr) {
         return true;
     }
+    // Mutable glTexImage*D textures can become framebuffer-incomplete when sampled with a
+    // restricted mip range (GL_TEXTURE_BASE_LEVEL/MAX_LEVEL); keep the per-pass check for them.
+    if (!IsRenderbuffer() && mTarget != GL_TEXTURE_2D_MULTISAMPLE &&
+        !GetGLFormat().isSupportedForTextureStorage) {
+        return false;
+    }
     return mOwnsHandle == OwnsHandle::Yes && GetSharedResourceMemoryContents() == nullptr;
 }
 
