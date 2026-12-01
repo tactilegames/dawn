@@ -27,17 +27,113 @@
 
 #include <array>
 #include <cstdint>
+#include <cstring>
+#include <string>
 
+#include "absl/cleanup/cleanup.h"
 #include "src/dawn/native/Queue.h"
 #include "src/dawn/native/vulkan/BufferVk.h"
 #include "src/dawn/native/vulkan/DeviceVk.h"
+#include "src/dawn/native/vulkan/ResourceHeapVk.h"
 #include "src/dawn/tests/DawnTest.h"
 #include "src/dawn/utils/WGPUHelpers.h"
 
 namespace dawn::native::vulkan {
-namespace {
 
-class VulkanBufferUploadTests : public DawnTest {};
+class VulkanBufferUploadTests : public DawnTest {
+  protected:
+    wgpu::Buffer MakeCopyBuffer(uint64_t size) {
+        wgpu::BufferDescriptor desc;
+        desc.size = size;
+        desc.usage = wgpu::BufferUsage::CopySrc | wgpu::BufferUsage::CopyDst;
+        return device.CreateBuffer(&desc);
+    }
+
+    void ClearAndWait(const wgpu::Buffer& buffer, uint64_t size) {
+        auto encoder = device.CreateCommandEncoder();
+        encoder.ClearBuffer(buffer, 0, size);
+        auto commands = encoder.Finish();
+        queue.Submit(1, &commands);
+        WaitForAllOperations();
+    }
+
+    static VkMappedMemoryRange CacheRange(const ResourceMemoryAllocation& allocation,
+                                          VkDeviceSize offset,
+                                          VkDeviceSize size) {
+        return Buffer::GetMappedMemoryRange(allocation, offset, size, 64);
+    }
+
+    static const ResourceMemoryAllocation& Allocation(const Buffer* buffer) {
+        return buffer->mMemoryAllocation;
+    }
+
+#if defined(DAWN_ENABLE_ERROR_INJECTION)
+    void CheckCacheFailure(uint64_t injectionIndex, const char* operation, bool expectNoWrite) {
+        auto* deviceVk = ToBackend(FromAPI(device.Get()));
+        auto* queueBase = FromAPI(queue.Get());
+        constexpr std::array<uint32_t, 4> kInitial = {1, 2, 3, 4};
+        auto buffer = MakeCopyBuffer(sizeof(kInitial));
+        auto* bufferVk = ToBackend(FromAPI(buffer.Get()));
+        DAWN_TEST_UNSUPPORTED_IF(!bufferVk->IsHostVisibleForTesting());
+
+        const auto& allocation = Allocation(bufferVk);
+        const auto* heap = ToBackend(allocation.GetResourceHeap());
+        const auto atomSize = deviceVk->GetDeviceInfo().properties.limits.nonCoherentAtomSize;
+        DAWN_TEST_UNSUPPORTED_IF(allocation.GetOffset() % atomSize != 0);
+
+        // Route coherent adapters through the same Vulkan calls so fault injection is portable.
+        const bool wasCoherent = bufferVk->mHostCoherent;
+        bufferVk->mHostCoherent = false;
+        absl::Cleanup restoreCoherency = [&] { bufferVk->mHostCoherent = wasCoherent; };
+
+        queue.WriteBuffer(buffer, 0, kInitial.data(), sizeof(kInitial));
+        ASSERT_FALSE(bufferVk->NeedsInitialization());
+        bufferVk->SetInitialized(false);
+        const size_t lazyClears = deviceVk->GetLazyClearCountForTesting();
+
+        constexpr uint32_t kPartial = 99;
+        constexpr std::array<uint32_t, 4> kExpected = {0, kPartial, 0, 0};
+        ClearErrorInjector();
+        EnableErrorInjector();
+        InjectErrorAt(injectionIndex);
+        MaybeError upload =
+            queueBase->WriteBuffer(bufferVk, sizeof(kPartial), ByteSpanFromRef(kPartial));
+        DisableErrorInjector();
+        ClearErrorInjector();
+        ASSERT_TRUE(upload.IsError());
+        auto error = upload.AcquireError();
+        EXPECT_EQ(error->GetMessage(),
+                  std::string(operation) + " failed with VK_FAKE_ERROR_FOR_TESTING");
+        EXPECT_TRUE(bufferVk->NeedsInitialization());
+        EXPECT_EQ(deviceVk->GetLazyClearCountForTesting(), lazyClears);
+
+        {
+            void* mapped = nullptr;
+            VkDeviceMemory memory = heap->GetMemory();
+            ASSERT_EQ(deviceVk->fn.MapMemory(deviceVk->GetVkDevice(), memory,
+                                             allocation.GetOffset(), VK_WHOLE_SIZE, 0, &mapped),
+                      VK_SUCCESS);
+            absl::Cleanup unmap = [&] {
+                deviceVk->fn.UnmapMemory(deviceVk->GetVkDevice(), memory);
+            };
+            if (expectNoWrite || wasCoherent) {
+                const VkMappedMemoryRange range = Buffer::GetMappedMemoryRange(
+                    allocation, 0, sizeof(kInitial), checked_cast<size_t>(atomSize));
+                ASSERT_EQ(
+                    deviceVk->fn.InvalidateMappedMemoryRanges(deviceVk->GetVkDevice(), 1, &range),
+                    VK_SUCCESS);
+                const auto& expected = expectNoWrite ? kInitial : kExpected;
+                EXPECT_EQ(std::memcmp(mapped, expected.data(), sizeof(expected)), 0);
+            }
+        }
+
+        queue.WriteBuffer(buffer, sizeof(kPartial), &kPartial, sizeof(kPartial));
+        EXPECT_FALSE(bufferVk->NeedsInitialization());
+        EXPECT_EQ(deviceVk->GetLazyClearCountForTesting(), lazyClears + 1);
+        EXPECT_BUFFER_U32_RANGE_EQ(kExpected.data(), buffer, 0, kExpected.size());
+    }
+#endif
+};
 
 TEST_P(VulkanBufferUploadTests, RecoversAfterBusyUpload) {
     DAWN_TEST_UNSUPPORTED_IF(UsesWire());
@@ -154,9 +250,147 @@ TEST_P(VulkanBufferUploadTests, LaterStorageWriteRequiresNewHostBarrier) {
     EXPECT_BUFFER_U32_RANGE_EQ(kExpected.data(), buffer, 0, kExpected.size());
 }
 
+TEST_P(VulkanBufferUploadTests, NonCoherentCacheRangeUsesHeapOffsets) {
+    ResourceHeap heap(VK_NULL_HANDLE, 0, 500);
+    AllocationInfo info{
+        .mMethod = AllocationMethod::kSubAllocated,
+        .mRequestedSize = 372,
+    };
+    ResourceMemoryAllocation allocation(info, 128, &heap);
+
+    auto partial = CacheRange(allocation, 76, 8);
+    EXPECT_EQ(partial.offset, 192u);
+    EXPECT_EQ(partial.size, 64u);
+
+    auto acrossAtoms = CacheRange(allocation, 120, 16);
+    EXPECT_EQ(acrossAtoms.offset, 192u);
+    EXPECT_EQ(acrossAtoms.size, 128u);
+
+    auto atHeapEnd = CacheRange(allocation, 368, 4);
+    EXPECT_EQ(atHeapEnd.offset, 448u);
+    EXPECT_EQ(atHeapEnd.size, 52u);
+}
+
+#if defined(DAWN_ENABLE_ERROR_INJECTION)
+TEST_P(VulkanBufferUploadTests, InvalidateFailureSkipsWriteAndUnmaps) {
+    DAWN_TEST_UNSUPPORTED_IF(UsesWire());
+    CheckCacheFailure(1, "vkInvalidateMappedMemoryRanges", true);
+}
+
+TEST_P(VulkanBufferUploadTests, FlushFailureLeavesBufferUninitializedAndUnmaps) {
+    DAWN_TEST_UNSUPPORTED_IF(UsesWire());
+    CheckCacheFailure(2, "vkFlushMappedMemoryRanges", false);
+}
+#endif
+
+TEST_P(VulkanBufferUploadTests, RecoversAfterLaterCopyDstWriteInSameSubmission) {
+    DAWN_TEST_UNSUPPORTED_IF(UsesWire());
+    constexpr std::array<uint32_t, 5> kInitial = {1, 2, 3, 4, 5};
+    auto buffer = MakeCopyBuffer(sizeof(kInitial));
+    auto* bufferVk = ToBackend(FromAPI(buffer.Get()));
+    DAWN_TEST_UNSUPPORTED_IF(!bufferVk->IsHostVisibleForTesting());
+    queue.WriteBuffer(buffer, 0, kInitial.data(), sizeof(kInitial));
+    ClearAndWait(buffer, sizeof(uint32_t));
+
+    const auto priorSerial = bufferVk->GetLastUsageSerial();
+    constexpr uint32_t kStaged = 6;
+    queue.WriteBuffer(buffer, 0, &kStaged, sizeof(kStaged));
+    const auto pendingSerial = bufferVk->GetLastUsageSerial();
+    auto* queueBase = FromAPI(queue.Get());
+    ASSERT_GT(pendingSerial, priorSerial);
+    ASSERT_EQ(pendingSerial, queueBase->GetPendingCommandSerial());
+
+    auto encoder = device.CreateCommandEncoder();
+    encoder.ClearBuffer(buffer, sizeof(uint32_t), sizeof(uint32_t));
+    auto commands = encoder.Finish();
+    queue.Submit(1, &commands);
+    WaitForAllOperations();
+    ASSERT_EQ(bufferVk->GetLastUsageSerial(), pendingSerial);
+    ASSERT_GE(queueBase->GetCompletedCommandSerial(), pendingSerial);
+
+    constexpr uint32_t kDirect = 7;
+    queue.WriteBuffer(buffer, 2 * sizeof(uint32_t), &kDirect, sizeof(kDirect));
+    EXPECT_EQ(bufferVk->GetLastUsageSerial(), pendingSerial);
+    constexpr std::array<uint32_t, 5> kExpected = {kStaged, 0, kDirect, 4, 5};
+    EXPECT_BUFFER_U32_RANGE_EQ(kExpected.data(), buffer, 0, kExpected.size());
+}
+
+TEST_P(VulkanBufferUploadTests, DestroyAfterStagedWriteBeforeSubmit) {
+    DAWN_TEST_UNSUPPORTED_IF(UsesWire());
+    constexpr uint32_t kValue = 15;
+    auto buffer = MakeCopyBuffer(sizeof(kValue));
+    auto* bufferVk = ToBackend(FromAPI(buffer.Get()));
+    DAWN_TEST_UNSUPPORTED_IF(!bufferVk->IsHostVisibleForTesting());
+    ClearAndWait(buffer, sizeof(kValue));
+
+    const auto priorSerial = bufferVk->GetLastUsageSerial();
+    queue.WriteBuffer(buffer, 0, &kValue, sizeof(kValue));
+    const auto pendingSerial = bufferVk->GetLastUsageSerial();
+    auto* queueBase = FromAPI(queue.Get());
+    ASSERT_GT(pendingSerial, priorSerial);
+    ASSERT_EQ(pendingSerial, queueBase->GetPendingCommandSerial());
+    buffer.Destroy();
+    ASSERT_EQ(bufferVk->GetHandle(), VK_NULL_HANDLE);
+    queue.Submit(0, nullptr);
+    WaitForAllOperations();
+    EXPECT_GE(queueBase->GetCompletedCommandSerial(), pendingSerial);
+}
+
+TEST_P(VulkanBufferUploadTests, OneSuballocationRecoversWhileSiblingIsBusy) {
+    DAWN_TEST_UNSUPPORTED_IF(UsesWire());
+    DAWN_TEST_UNSUPPORTED_IF(HasToggleEnabled("disable_resource_suballocation"));
+
+    constexpr std::array<uint32_t, 4> kStaged = {1, 2, 3, 4};
+    auto first = MakeCopyBuffer(sizeof(kStaged));
+    auto second = MakeCopyBuffer(sizeof(kStaged));
+    auto* firstVk = ToBackend(FromAPI(first.Get()));
+    auto* secondVk = ToBackend(FromAPI(second.Get()));
+    DAWN_TEST_UNSUPPORTED_IF(!firstVk->IsHostVisibleForTesting() ||
+                             !secondVk->IsHostVisibleForTesting());
+    ASSERT_EQ(Allocation(firstVk).GetInfo().mMethod, AllocationMethod::kSubAllocated);
+    ASSERT_EQ(Allocation(secondVk).GetInfo().mMethod, AllocationMethod::kSubAllocated);
+    ASSERT_EQ(Allocation(firstVk).GetResourceHeap(), Allocation(secondVk).GetResourceHeap());
+    ASSERT_NE(Allocation(firstVk).GetOffset(), Allocation(secondVk).GetOffset());
+
+    ClearAndWait(first, sizeof(kStaged));
+    ClearAndWait(second, sizeof(kStaged));
+    auto* queueBase = FromAPI(queue.Get());
+
+    auto priorSerial = firstVk->GetLastUsageSerial();
+    queue.WriteBuffer(first, 0, kStaged.data(), sizeof(kStaged));
+    const auto recoveredSerial = firstVk->GetLastUsageSerial();
+    ASSERT_GT(recoveredSerial, priorSerial);
+    queue.Submit(0, nullptr);
+    WaitForAllOperations();
+
+    priorSerial = secondVk->GetLastUsageSerial();
+    queue.WriteBuffer(second, 0, kStaged.data(), sizeof(kStaged));
+    const auto busySerial = secondVk->GetLastUsageSerial();
+    ASSERT_GT(busySerial, priorSerial);
+    queueBase->ForceEventualFlushOfCommands();
+    MaybeError submit = queueBase->SubmitPendingCommands();
+    if (submit.IsError()) {
+        FAIL() << submit.AcquireError()->GetMessage();
+    }
+    ASSERT_EQ(queueBase->GetLastSubmittedCommandSerial(), busySerial);
+    ASSERT_LT(queueBase->GetCompletedCommandSerial(), busySerial);
+
+    constexpr uint32_t kDirect = 7;
+    queue.WriteBuffer(first, sizeof(uint32_t), &kDirect, sizeof(kDirect));
+    EXPECT_EQ(firstVk->GetLastUsageSerial(), recoveredSerial);
+    EXPECT_LT(queueBase->GetCompletedCommandSerial(), busySerial);
+
+    constexpr uint32_t kFallback = 8;
+    queue.WriteBuffer(second, sizeof(uint32_t), &kFallback, sizeof(kFallback));
+    EXPECT_GT(secondVk->GetLastUsageSerial(), busySerial);
+    constexpr std::array<uint32_t, 4> kExpectedFirst = {1, kDirect, 3, 4};
+    constexpr std::array<uint32_t, 4> kExpectedSecond = {1, kFallback, 3, 4};
+    EXPECT_BUFFER_U32_RANGE_EQ(kExpectedFirst.data(), first, 0, kExpectedFirst.size());
+    EXPECT_BUFFER_U32_RANGE_EQ(kExpectedSecond.data(), second, 0, kExpectedSecond.size());
+}
+
 DAWN_INSTANTIATE_TEST(VulkanBufferUploadTests,
                       VulkanBackend(),
                       VulkanBackend({"disable_resource_suballocation"}));
 
-}  // anonymous namespace
 }  // namespace dawn::native::vulkan

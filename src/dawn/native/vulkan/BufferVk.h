@@ -93,6 +93,13 @@ class Buffer final : public BufferBase {
                                                  const absl::flat_hash_set<Ref<Buffer>>& buffers);
 
   private:
+    friend class VulkanBufferUploadTests;
+
+    static VkMappedMemoryRange GetMappedMemoryRange(const ResourceMemoryAllocation& allocation,
+                                                    VkDeviceSize offset,
+                                                    VkDeviceSize size,
+                                                    size_t nonCoherentAtomSize);
+
     ~Buffer() override;
     using BufferBase::BufferBase;
 
@@ -137,7 +144,9 @@ class Buffer final : public BufferBase {
     wgpu::BufferUsage mReadUsage = wgpu::BufferUsage::None;
     wgpu::ShaderStage mReadShaderStages = wgpu::ShaderStage::None;
 
-    bool mHostWriteBarrierSubmitted : 1 = false;
+    // A successful submission covered the last GPU write with a host barrier. Direct uploads
+    // also wait for the usage serial so that subsequent GPU reads have finished.
+    bool mHostWriteBarrierSubmitted = false;
     bool mHostVisible : 1 = false;
     bool mHostCoherent : 1 = false;
 };
