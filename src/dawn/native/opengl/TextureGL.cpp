@@ -526,7 +526,17 @@ bool Texture::CanCacheFramebuffers() const {
     if (mStorage != nullptr) {
         return mStorage->CanCacheFramebuffers();
     }
+    if (mDefaultFramebufferAlias != nullptr) {
+        return true;
+    }
     return mOwnsHandle == OwnsHandle::Yes && GetSharedResourceMemoryContents() == nullptr;
+}
+
+uint64_t Texture::ComputeEstimatedByteSize() const {
+    if (mStorage != nullptr) {
+        return 0;
+    }
+    return TextureBase::ComputeEstimatedByteSize();
 }
 
 GLuint Texture::GetRenderbufferHandle() const {
@@ -982,9 +992,11 @@ FramebufferAttachment TextureView::GetFramebufferAttachment(
     if (passSampleCount.has_value() && passSampleCount.value() != GetTexture()->GetSampleCount()) {
         result.multisampleRenderToTextureSamples = static_cast<GLsizei>(*passSampleCount);
     }
-    result.cacheable = useOwnView ? mOwnsHandle == OwnsHandle::Yes &&
-                                        GetTexture()->GetSharedResourceMemoryContents() == nullptr
-                                  : ToBackend(GetTexture())->CanCacheFramebuffers();
+    // Exclude multisampled-render-to-texture passes from the cache so drivers do not retain
+    // implicit full-size multisample buffers across up to kMaxCachedFramebuffers entries.
+    bool ownerCacheable = ToBackend(GetTexture())->CanCacheFramebuffers() &&
+                          (!useOwnView || mOwnsHandle == OwnsHandle::Yes);
+    result.cacheable = ownerCacheable && result.multisampleRenderToTextureSamples == 0;
     return result;
 }
 

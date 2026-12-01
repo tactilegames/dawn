@@ -152,16 +152,18 @@ void SwapChainEGL::DeleteBackingTexture() {
     if (texture == 0 && framebuffer == 0) {
         return;
     }
-    IgnoreErrors(ToBackend(GetDevice())
-                     ->EnqueueGL([texture, framebuffer](const OpenGLFunctions& gl) -> MaybeError {
-                         if (texture != 0) {
-                             DAWN_GL_TRY_IGNORE_ERRORS(gl, DeleteTextures(1, &texture));
-                         }
-                         if (framebuffer != 0) {
-                             DAWN_GL_TRY_IGNORE_ERRORS(gl, DeleteFramebuffers(1, &framebuffer));
-                         }
-                         return {};
-                     }));
+    Device* device = ToBackend(GetDevice());
+    IgnoreErrors(
+        device->EnqueueGL([device, texture, framebuffer](const OpenGLFunctions& gl) -> MaybeError {
+            if (texture != 0) {
+                device->ForgetFramebuffersUsing(gl, texture, /*renderbuffer=*/false);
+                DAWN_GL_TRY_IGNORE_ERRORS(gl, DeleteTextures(1, &texture));
+            }
+            if (framebuffer != 0) {
+                DAWN_GL_TRY_IGNORE_ERRORS(gl, DeleteFramebuffers(1, &framebuffer));
+            }
+            return {};
+        }));
 }
 
 MaybeError SwapChainEGL::EndFrameInWindow(const OpenGLFunctions& gl) {
@@ -181,6 +183,11 @@ MaybeError SwapChainEGL::PresentImpl() {
     Device* device = ToBackend(GetDevice());
     EGLDisplay display = device->GetEGLDisplay();
     const EGLFunctions& egl = device->GetEGL(false);
+
+    if (!mFrameInWindow) {
+        // Flush deferred texture creation/clears before ensuring lazy initialization and blitting.
+        DAWN_TRY(device->FlushPendingGLCommands());
+    }
 
     // Do the reverse-Y blit from the fake surface texture to the default framebuffer.
     {
@@ -202,8 +209,14 @@ MaybeError SwapChainEGL::PresentImpl() {
             egl.SwapBuffers(display, mEGLSurface);
             mTexture->APIDestroy();
             mTexture = nullptr;
+            mTextureView = nullptr;
             return {};
         }
+
+        // Reused fallback storage carries the pixels from two frames ago: lazy-clear if untouched
+        // or discarded before blitting to the window.
+        DAWN_TRY(
+            mTexture->EnsureSubresourceContentInitialized(gl, mTexture->GetAllSubresources()));
 
         // The blit framebuffer is kept across presents (and handed to the next swapchain of this
         // device on reconfigure): some drivers (PowerVR GE8320) block in glDeleteFramebuffers
@@ -234,6 +247,7 @@ MaybeError SwapChainEGL::PresentImpl() {
 
     mTexture->APIDestroy();
     mTexture = nullptr;
+    mTextureView = nullptr;
 
     return {};
 }
@@ -262,6 +276,13 @@ ResultOrError<SwapChainTextureInfo> SwapChainEGL::GetCurrentTextureImpl() {
     }
 
     if (mFrameInWindow) {
+        // Release any fallback textures allocated during transient surface-size mismatches.
+        for (Ref<Texture>& storage : mStorage) {
+            if (storage != nullptr) {
+                storage->APIDestroy();
+                storage = nullptr;
+            }
+        }
         Device* device = ToBackend(GetDevice());
         // The backing texture outlives the frame: only render passes that cannot draw into the
         // window, and copies that read the frame, touch it.
@@ -326,17 +347,17 @@ void SwapChainEGL::DetachFromSurfaceImpl() {
 
     DeleteBlitFramebuffer();
 
+    if (mTexture != nullptr) {
+        mTexture->APIDestroy();
+        mTexture = nullptr;
+    }
+    mTextureView = nullptr;
+
     for (Ref<Texture>& storage : mStorage) {
         if (storage != nullptr) {
             storage->APIDestroy();
             storage = nullptr;
         }
-    }
-
-    if (mTexture != nullptr) {
-        mTexture->APIDestroy();
-        mTexture = nullptr;
-        mTextureView = nullptr;
     }
 }
 

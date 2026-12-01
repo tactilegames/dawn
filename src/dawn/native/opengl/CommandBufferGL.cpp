@@ -1452,6 +1452,7 @@ MaybeError CommandBuffer::ExecuteRenderPass(BeginRenderPassCmd* renderPass,
         DAWN_GL_TRY(gl, BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0));
         GLenum back = GL_BACK;
         DAWN_GL_TRY(gl, DrawBuffers(1, &back));
+        DAWN_TRY(CheckFramebufferComplete(gl, GL_DRAW_FRAMEBUFFER));
     } else {
         // Get the framebuffer used for this render pass, and on first use attach its images and set
         // its glDrawBuffers (framebuffer state the cached object keeps).
@@ -1495,10 +1496,10 @@ MaybeError CommandBuffer::ExecuteRenderPass(BeginRenderPassCmd* renderPass,
             DAWN_GL_TRY(gl, GenFramebuffers(1, &fbo));
         }
         ownsFbo = !cacheable;
-        DAWN_GL_TRY(gl, BindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo));
 
         if (created) {
             MaybeError setup = [&]() -> MaybeError {
+                DAWN_GL_TRY(gl, BindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo));
                 for (uint8_t a = 0; a < key.attachmentCount; ++a) {
                     DAWN_TRY(AttachToFramebuffer(gl, GL_DRAW_FRAMEBUFFER, key.attachments[a]));
                 }
@@ -1507,12 +1508,17 @@ MaybeError CommandBuffer::ExecuteRenderPass(BeginRenderPassCmd* renderPass,
                 return CheckFramebufferComplete(gl, GL_DRAW_FRAMEBUFFER);
             }();
             if (setup.IsError()) {
-                // A later pass with the same attachments must not reuse it half set up.
+                // A later pass with the same attachments must not reuse it half set up, and an
+                // uncached temporary FBO must not leak on failure.
                 if (cacheable) {
                     ToBackend(GetDevice())->ForgetRenderPassFramebuffer(gl, fbo);
+                } else {
+                    DAWN_GL_TRY_IGNORE_ERRORS(gl, DeleteFramebuffers(1, &fbo));
                 }
                 return setup;
             }
+        } else {
+            DAWN_GL_TRY(gl, BindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo));
         }
     }
 

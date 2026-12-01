@@ -181,8 +181,8 @@ class Device final : public DeviceBase {
     // Execute the GL work immediately without flushing pending tasks.
     // This is used for tasks that don't depend on previous tasks such as resource creations.
     template <typename Fn>
-    auto ExecuteGL(ExecutionQueueBase::SubmitMode submitMode,
-                   Fn&& work) -> std::invoke_result_t<Fn, const OpenGLFunctions&> {
+    auto ExecuteGL(ExecutionQueueBase::SubmitMode submitMode, Fn&& work)
+        -> std::invoke_result_t<Fn, const OpenGLFunctions&> {
         ContextEGL::ScopedMakeCurrent scopedCurrentContext;
         DAWN_TRY_ASSIGN(scopedCurrentContext, mContext->MakeCurrent());
 
@@ -253,7 +253,17 @@ class Device final : public DeviceBase {
         std::array<FramebufferAttachment, kMaxColorAttachments + 1> attachments = {};
         uint8_t attachmentCount = 0;
 
-        bool operator==(const RenderPassFramebufferKey&) const = default;
+        bool operator==(const RenderPassFramebufferKey& other) const {
+            if (attachmentCount != other.attachmentCount) {
+                return false;
+            }
+            for (uint8_t i = 0; i < attachmentCount; ++i) {
+                if (attachments[i] != other.attachments[i]) {
+                    return false;
+                }
+            }
+            return true;
+        }
     };
     // Returns the framebuffer for `key`, generating it when none is cached; `created` says whether
     // the caller must attach the images and set its draw buffers.

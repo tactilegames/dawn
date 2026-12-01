@@ -534,9 +534,10 @@ ResultOrError<GLuint> Device::GetOrCreateRenderPassFramebuffer(const OpenGLFunct
                              [](const CachedFramebuffer& a, const CachedFramebuffer& b) {
                                  return a.lastUse < b.lastUse;
                              });
-        DAWN_GL_TRY(gl, DeleteFramebuffers(1, &oldest->framebuffer));
+        GLuint evicted = oldest->framebuffer;
         *oldest = mRenderPassFramebuffers.back();
         mRenderPassFramebuffers.pop_back();
+        DAWN_GL_TRY_IGNORE_ERRORS(gl, DeleteFramebuffers(1, &evicted));
     }
 
     GLuint framebuffer = 0;
@@ -579,6 +580,8 @@ void Device::ForgetRenderPassFramebuffer(const OpenGLFunctions& gl, GLuint frame
 void Device::DestroyImpl(DestroyReason reason) {
     DAWN_ASSERT(GetState() == State::Disconnected);
 
+    // Cached FBOs belong to this device's non-shared GL context and are freed when it is destroyed.
+    mRenderPassFramebuffers.clear();
     mTextureBuiltinsBuffer = nullptr;
 }
 

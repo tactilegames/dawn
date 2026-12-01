@@ -100,6 +100,7 @@ class Texture final : public TextureBase {
     // Whether render passes may keep a framebuffer attached to this texture between passes: only
     // when Dawn alone creates and deletes its GL object (not EGLImage or shared texture memory).
     bool CanCacheFramebuffers() const;
+    uint64_t ComputeEstimatedByteSize() const override;
 
     MaybeError EnsureSubresourceContentInitialized(const OpenGLFunctions& gl,
                                                    const SubresourceRange& range);
