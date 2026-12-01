@@ -22,9 +22,10 @@ than one changing only `tactile/*.md`, publishes the merged commit as [release](
 `dawn-<first 8>-tactile.<n>` (Android-only releases before that were named
 `dawn-android-<first 8>-gles.<n>`; the count continues; `tactile.4` added Windows x64 and
 `tactile.5` added the remaining platforms so every platform comes from one release). A release is
-never replaced. Starting at `tactile.5`, each release contains all platform archives matching
-Google's filenames and layouts, with a `licenses/` folder in each archive (in the asset names below,
-`<rev>` is the full 40-character upstream Dawn commit from `tactile/release.json`):
+never replaced. The current workflow (since `dawn-9de0fd67-tactile.5`) publishes all platform
+archives in every release, matching Google's filenames and layouts with a `licenses/` folder in
+each archive (in the asset names below, `<rev>` is the full 40-character upstream Dawn commit from
+`tactile/release.json`):
 
 - `dawn-android-<rev>.tar.gz`:
   - `arm64-v8a/`, `armeabi-v7a/`, `x86/`, `x86_64/`: the static `libwebgpu_dawn.a` for each ABI,
@@ -48,9 +49,9 @@ Google's filenames and layouts, with a `licenses/` folder in each archive (in th
 - `LICENSE`: Dawn's license
 
 Each desktop archive includes its own headers (`include/`). For Android and the Apple xcframework,
-use `dawn-headers-<rev>.tar.gz` from the same release (or, for older tags before `tactile.5` that do
-not ship a headers archive, Google's `dawn-headers-<rev>.tar.gz` for the same upstream revision: the
-fixes change no public header).
+use `dawn-headers-<rev>.tar.gz` from the same release when it ships one, or Google's
+`dawn-headers-<rev>.tar.gz` for the same upstream revision (older tags before
+`dawn-9de0fd67-tactile.5` do not ship a headers archive; the fixes change no public header).
 
 ## The fixes
 
@@ -60,7 +61,7 @@ fixes change no public header).
 | Upload tightly packed compressed textures in whole images (batching contiguous 3D/array layers into one call when they fit in `GLsizei`, otherwise one image per call) instead of one call per block row. | OpenGL ES | `gles.1` |
 | Lazy-clear each mip level with its own row pitch. | OpenGL ES, OpenGL | `gles.1` |
 | Reuse a direct Dispatch's synchronization scope when its bind groups and resource table repeat, and forget the cached scope when the compute pass ends. | all | `gles.2` |
-| Let an Android swapchain draw eligible render passes and resolves straight into its window, behind the device toggle `gl_draw_swapchain_into_window`. It applies only when the surface's usage is at most RenderAttachment and CopySrc; with any other usage the toggle has no effect and frames present upright as usual. When active, eligible passes draw directly into the window while dimensions match the configuration (other passes and size mismatches fall back to the backing texture and blit), and the window shows the frame's rows bottom-up in both paths, so an app enabling the toggle on such a surface draws its frames mirrored vertically. | OpenGL ES | `gles.3` |
+| Let an Android swapchain draw eligible render passes and resolves straight into its window, behind the device toggle `gl_draw_swapchain_into_window`. It applies only when the surface's usage is at most RenderAttachment and CopySrc; with any other usage the toggle has no effect and frames present upright as usual. When active, eligible passes draw directly into the window if its dimensions match the configuration at texture acquisition (other passes, and frames whose dimensions differ at acquisition, fall back to the backing texture and a scaling blit), and the window shows the frame's rows bottom-up in both paths, so an app enabling the toggle on such a surface draws its frames mirrored vertically. | OpenGL ES | `gles.3` |
 | Offer an sRGB window surface without `EGL_KHR_no_config_context` where `EGL_KHR_gl_colorspace` is present. | OpenGL ES, OpenGL (EGL) | `gles.3` |
 | Without validation, look up each rewritten indirect draw's arguments by its own index. D3D12 rewrites only draws whose pipeline reads `vertex_index` or `instance_index`, OpenGL only indexed ones; a pass that also had plain indirect draws read past the rewritten ones and crashed (crbug.com/495489174). The bookkeeping changed in D3D11, D3D12, Metal, Vulkan and OpenGL, the backends that use it; only the listed ones rewrite draws without validation. | D3D12, OpenGL, OpenGL ES | `tactile.4` |
 | Without validation, rewrite the indirect draws of a render bundle too: a bundle's draws that needed rewriting were never rewritten, and the backend looked up arguments nobody wrote. | D3D12, OpenGL, OpenGL ES | `tactile.4` |
