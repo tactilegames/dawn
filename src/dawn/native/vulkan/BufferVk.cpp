@@ -694,6 +694,7 @@ template <typename F>
 MaybeError Buffer::MapMemoryAndPerformOperation(size_t requestedOffset,
                                                 size_t requestedSize,
                                                 F&& op) {
+    DAWN_ASSERT(requestedSize > 0);
     Device* device = ToBackend(GetDevice());
 
     DAWN_ASSERT(mHostVisible);
@@ -727,9 +728,10 @@ MaybeError Buffer::MapMemoryAndPerformOperation(size_t requestedOffset,
         // TODO(crbug.com/dawn/774): Persistently map frequently updated buffers instead of
         // mapping/unmapping each time.
         void* mappedPointer;
-        DAWN_TRY(CheckVkSuccess(device->fn.MapMemory(device->GetVkDevice(), deviceMemory, mapOffset,
-                                                     mapSize, 0, &mappedPointer),
-                                "vkMapMemory"));
+        DAWN_TRY(CheckVkOOMThenSuccess(
+            device->fn.MapMemory(device->GetVkDevice(), deviceMemory, mapOffset, mapSize, 0,
+                                 &mappedPointer),
+            "vkMapMemory"));
         temporarilyMapped = true;
         // SAFETY: A successful call to vkMapMemory returns a pointer to mapSize bytes.
         memory = DAWN_UNSAFE_BUFFERS(
@@ -738,7 +740,7 @@ MaybeError Buffer::MapMemoryAndPerformOperation(size_t requestedOffset,
     }
 
     if (!mHostCoherent) {
-        DAWN_TRY(CheckVkSuccess(
+        DAWN_TRY(CheckVkOOMThenSuccess(
             device->fn.InvalidateMappedMemoryRanges(device->GetVkDevice(), 1, &cacheRange),
             "vkInvalidateMappedMemoryRanges"));
     }
@@ -746,7 +748,7 @@ MaybeError Buffer::MapMemoryAndPerformOperation(size_t requestedOffset,
     op(memory.subspan(writeOffset, requestedSize));
 
     if (!mHostCoherent) {
-        DAWN_TRY(CheckVkSuccess(
+        DAWN_TRY(CheckVkOOMThenSuccess(
             device->fn.FlushMappedMemoryRanges(device->GetVkDevice(), 1, &cacheRange),
             "vkFlushMappedMemoryRanges"));
     }

@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <string_view>
 
 #include "absl/cleanup/cleanup.h"
 #include "src/dawn/native/Queue.h"
@@ -69,6 +70,8 @@ class VulkanBufferUploadTests : public DawnTest {
 
 #if defined(DAWN_ENABLE_ERROR_INJECTION)
     void CheckCacheFailure(uint64_t injectionIndex, const char* operation, bool expectNoWrite) {
+        DAWN_TEST_UNSUPPORTED_IF(!HasToggleEnabled("lazy_clear_resource_on_first_use"));
+
         auto* deviceVk = ToBackend(FromAPI(device.Get()));
         auto* queueBase = FromAPI(queue.Get());
         constexpr std::array<uint32_t, 4> kInitial = {1, 2, 3, 4};
@@ -127,10 +130,108 @@ class VulkanBufferUploadTests : public DawnTest {
             }
         }
 
-        queue.WriteBuffer(buffer, sizeof(kPartial), &kPartial, sizeof(kPartial));
+        // Retry through the internal entry point to verify backend cleanup.
+        ASSERT_TRUE(queueBase->WriteBuffer(bufferVk, sizeof(kPartial), ByteSpanFromRef(kPartial))
+                        .IsSuccess());
         EXPECT_FALSE(bufferVk->NeedsInitialization());
         EXPECT_EQ(deviceVk->GetLazyClearCountForTesting(), lazyClears + 1);
         EXPECT_BUFFER_U32_RANGE_EQ(kExpected.data(), buffer, 0, kExpected.size());
+    }
+
+    void CheckCreateBufferCacheOOM() {
+        DAWN_TEST_UNSUPPORTED_IF(!HasToggleEnabled("lazy_clear_resource_on_first_use"));
+
+        auto* deviceVk = ToBackend(FromAPI(device.Get()));
+        wgpu::BufferDescriptor desc;
+        desc.size = 1;
+        desc.usage = wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst;
+        auto probe = device.CreateBuffer(&desc);
+        auto* probeVk = ToBackend(FromAPI(probe.Get()));
+        const auto* heap = ToBackend(Allocation(probeVk).GetResourceHeap());
+
+        // Simulate non-coherent memory in Dawn's per-device copy of the memory properties.
+        auto& flags = const_cast<VulkanDeviceInfo&>(deviceVk->GetDeviceInfo())
+                          .memoryTypes[heap->GetMemoryType()]
+                          .propertyFlags;
+        const auto originalFlags = flags;
+        flags &= ~VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        absl::Cleanup restoreCoherency = [&] { flags = originalFlags; };
+
+        ClearErrorInjector();
+        EnableErrorInjector();
+        probe = device.CreateBuffer(&desc);
+        DisableErrorInjector();
+        const uint64_t injectionCount = AcquireErrorInjectorCallCount();
+        probeVk = ToBackend(FromAPI(probe.Get()));
+        ASSERT_FALSE(probeVk->IsError());
+        ASSERT_FALSE(probeVk->mHostCoherent);
+
+        // Padding initialization ends with invalidate and flush, each offering OOM then internal.
+        ASSERT_GE(injectionCount, 4u);
+        const std::array cacheCalls = {"vkInvalidateMappedMemoryRanges",
+                                       "vkFlushMappedMemoryRanges"};
+        for (size_t i = 0; i < cacheCalls.size(); ++i) {
+            const uint64_t injectionIndex = injectionCount - 4 + 2 * i;
+            const std::string expectedMessage =
+                std::string(cacheCalls[i]) + " failed with VK_FAKE_DEVICE_OOM_FOR_TESTING";
+            device.PushErrorScope(wgpu::ErrorFilter::OutOfMemory);
+            EnableErrorInjector();
+            InjectErrorAt(injectionIndex);
+            auto buffer = device.CreateBuffer(&desc);
+            DisableErrorInjector();
+            ClearErrorInjector();
+
+            EXPECT_TRUE(FromAPI(buffer.Get())->IsError());
+            bool popped = false;
+            device.PopErrorScope(
+                wgpu::CallbackMode::AllowProcessEvents,
+                [&](wgpu::PopErrorScopeStatus status, wgpu::ErrorType type, wgpu::StringView message) {
+                    EXPECT_EQ(status, wgpu::PopErrorScopeStatus::Success);
+                    EXPECT_EQ(type, wgpu::ErrorType::OutOfMemory);
+                    EXPECT_NE(std::string_view(message).find(expectedMessage),
+                              std::string_view::npos);
+                    popped = true;
+                });
+            while (!popped) {
+                WaitABit();
+            }
+
+            auto alive = deviceVk->ValidateIsAlive();
+            ASSERT_TRUE(alive.IsSuccess());
+        }
+    }
+
+    void CheckPersistentMappingAfterCacheFailure() {
+        constexpr uint32_t kFirst = 7;
+        constexpr uint32_t kRetry = 42;
+        wgpu::BufferDescriptor desc;
+        desc.size = sizeof(kFirst);
+        desc.usage = wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst;
+        auto buffer = device.CreateBuffer(&desc);
+        auto* bufferVk = ToBackend(FromAPI(buffer.Get()));
+
+        const bool wasCoherent = bufferVk->mHostCoherent;
+        bufferVk->mHostCoherent = false;
+        absl::Cleanup restoreCoherency = [&] { bufferVk->mHostCoherent = wasCoherent; };
+
+        auto* queueBase = FromAPI(queue.Get());
+        ClearErrorInjector();
+        EnableErrorInjector();
+        // A persistent mapping skips vkMapMemory. Inject the generic flush failure.
+        InjectErrorAt(3);
+        auto upload = queueBase->WriteBuffer(bufferVk, 0, ByteSpanFromRef(kFirst));
+        DisableErrorInjector();
+        ClearErrorInjector();
+        ASSERT_TRUE(upload.IsError());
+        EXPECT_EQ(upload.AcquireError()->GetMessage(),
+                  "vkFlushMappedMemoryRanges failed with VK_FAKE_ERROR_FOR_TESTING");
+
+        ASSERT_TRUE(queueBase->WriteBuffer(bufferVk, 0, ByteSpanFromRef(kRetry)).IsSuccess());
+        MapAsyncAndWait(buffer, wgpu::MapMode::Read, 0, sizeof(kRetry));
+        uint32_t result = 0;
+        ASSERT_EQ(buffer.ReadMappedRange(0, &result, sizeof(result)), wgpu::Status::Success);
+        EXPECT_EQ(result, kRetry);
+        buffer.Unmap();
     }
 #endif
 };
@@ -274,12 +375,22 @@ TEST_P(VulkanBufferUploadTests, NonCoherentCacheRangeUsesHeapOffsets) {
 #if defined(DAWN_ENABLE_ERROR_INJECTION)
 TEST_P(VulkanBufferUploadTests, InvalidateFailureSkipsWriteAndUnmaps) {
     DAWN_TEST_UNSUPPORTED_IF(UsesWire());
-    CheckCacheFailure(1, "vkInvalidateMappedMemoryRanges", true);
+    CheckCacheFailure(3, "vkInvalidateMappedMemoryRanges", true);
 }
 
 TEST_P(VulkanBufferUploadTests, FlushFailureLeavesBufferUninitializedAndUnmaps) {
     DAWN_TEST_UNSUPPORTED_IF(UsesWire());
-    CheckCacheFailure(2, "vkFlushMappedMemoryRanges", false);
+    CheckCacheFailure(5, "vkFlushMappedMemoryRanges", false);
+}
+
+TEST_P(VulkanBufferUploadTests, CreateBufferCacheOOMPreservesDevice) {
+    DAWN_TEST_UNSUPPORTED_IF(UsesWire());
+    CheckCreateBufferCacheOOM();
+}
+
+TEST_P(VulkanBufferUploadTests, CacheFailurePreservesPersistentMapping) {
+    DAWN_TEST_UNSUPPORTED_IF(UsesWire());
+    CheckPersistentMappingAfterCacheFailure();
 }
 #endif
 
