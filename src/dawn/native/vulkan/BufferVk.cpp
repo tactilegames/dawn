@@ -459,6 +459,14 @@ VkBuffer Buffer::GetHandle() const {
     return mHandle;
 }
 
+bool Buffer::IsHostVisibleForTesting() const {
+    return mHostVisible;
+}
+
+void Buffer::DidSubmitHostWriteBarrier() {
+    mHostWriteBarrierSubmitted = true;
+}
+
 void Buffer::TransitionUsageNow(CommandRecordingContext* recordingContext,
                                 wgpu::BufferUsage usage,
                                 wgpu::ShaderStage shaderStage) {
@@ -544,6 +552,7 @@ BufferBarrier Buffer::TrackUsageAndGetResourceBarrier(wgpu::BufferUsage usage,
         }
 
         if (!isMapUsage) {
+            mHostWriteBarrierSubmitted = false;
             mLastWriteUsage = usage;
             mLastWriteShaderStage = shaderStage;
 
@@ -649,14 +658,20 @@ MaybeError Buffer::UploadData(uint64_t bufferOffset, Span<const std::byte> data)
 
     // Check if the buffer might have pending writes on the GPU. Even if the write workload has
     // finished, the write may still need a barrier to make the write available. For MapWrite
-    // buffers we know the GPU->HOST barrier was eagerly inserted. For other buffers we don't know
-    // if the right barrier was inserted and assume it wasn't.
-    const bool hasPendingWrites = !(GetInternalUsage() & wgpu::BufferUsage::MapWrite ||
-                                    mLastWriteUsage == wgpu::BufferUsage::None);
+    // buffers a GPU->HOST barrier is inserted eagerly. For staged uploads, the queue records a
+    // barrier at submit, and the usage serial tells us when that submission has finished.
+    const bool hasMapWrite = GetInternalUsage() & wgpu::BufferUsage::MapWrite;
+    const bool hasPendingWrites =
+        !(hasMapWrite || mHostWriteBarrierSubmitted || mLastWriteUsage == wgpu::BufferUsage::None);
 
     if (isInUse || hasPendingWrites || !mHostVisible) {
-        // Write to scratch buffer and copy into final destination buffer.
-        return BufferBase::UploadData(bufferOffset, data);
+        DAWN_TRY(BufferBase::UploadData(bufferOffset, data));
+        if (mHostVisible && !hasMapWrite) {
+            ToBackend(device->GetQueue())
+                ->GetPendingRecordingContext(Queue::SubmitMode::Passive)
+                ->stagedUploadBuffersForHostTransition.insert(this);
+        }
+        return {};
     }
 
     // Buffer does not have any pending uses and is CPU writable. We can map the buffer directly
@@ -695,7 +710,19 @@ MaybeError Buffer::MapMemoryAndPerformOperation(size_t requestedOffset,
     DAWN_ASSERT(mHostVisible);
     DAWN_ASSERT(GetLastUsageSerial() <= device->GetQueue()->GetCompletedCommandSerial());
 
-    VkDeviceMemory deviceMemory = ToBackend(mMemoryAllocation.GetResourceHeap())->GetMemory();
+    const ResourceHeap* heap = ToBackend(mMemoryAllocation.GetResourceHeap());
+    VkDeviceMemory deviceMemory = heap->GetMemory();
+    const VkDeviceSize allocationOffset = mMemoryAllocation.GetOffset();
+    VkDeviceSize cacheRangeSize = mAllocatedSize.value();
+    if (!mHostCoherent) {
+        const size_t atomSize =
+            checked_cast<size_t>(device->GetDeviceInfo().properties.limits.nonCoherentAtomSize);
+        DAWN_ASSERT(IsAligned(allocationOffset, atomSize));
+        // The allocator isolates non-coherent suballocations at atom boundaries.
+        cacheRangeSize =
+            std::min(Align(cacheRangeSize, atomSize), heap->GetSize() - allocationOffset);
+    }
+
     Span<std::byte> memory;
     size_t realOffset = requestedOffset;
 
@@ -705,8 +732,8 @@ MaybeError Buffer::MapMemoryAndPerformOperation(size_t requestedOffset,
     } else {
         // TODO(crbug.com/dawn/774): Persistently map frequently updated buffers instead of
         // mapping/unmapping each time.
-        VkDeviceSize offset = mMemoryAllocation.GetOffset();
-        VkDeviceSize mapSize = mAllocatedSize.value();
+        VkDeviceSize offset = allocationOffset;
+        VkDeviceSize mapSize = cacheRangeSize;
         if (mHostCoherent) {
             // We can map only the part of the buffer we need to upload the data.
             // We avoid this for non-coherent memory as the mapping needs to be aligned to
@@ -729,8 +756,8 @@ MaybeError Buffer::MapMemoryAndPerformOperation(size_t requestedOffset,
     VkMappedMemoryRange mappedMemoryRange = {};
     mappedMemoryRange.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
     mappedMemoryRange.memory = deviceMemory;
-    mappedMemoryRange.offset = mMemoryAllocation.GetOffset();
-    mappedMemoryRange.size = mAllocatedSize.value();
+    mappedMemoryRange.offset = allocationOffset;
+    mappedMemoryRange.size = cacheRangeSize;
     if (!mHostCoherent) {
         // For non-coherent memory we need to explicitly invalidate the memory range to make
         // available GPU writes visible.

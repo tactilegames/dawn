@@ -59,6 +59,9 @@ class Buffer final : public BufferBase {
                                              const UnpackedPtr<BufferDescriptor>& descriptor);
 
     VkBuffer GetHandle() const;
+    bool IsHostVisibleForTesting() const;
+
+    void DidSubmitHostWriteBarrier();
 
     // Transitions the buffer to be used as `usage`, recording any necessary barrier in
     // `commands`.
@@ -134,6 +137,7 @@ class Buffer final : public BufferBase {
     wgpu::BufferUsage mReadUsage = wgpu::BufferUsage::None;
     wgpu::ShaderStage mReadShaderStages = wgpu::ShaderStage::None;
 
+    bool mHostWriteBarrierSubmitted : 1 = false;
     bool mHostVisible : 1 = false;
     bool mHostCoherent : 1 = false;
 };
