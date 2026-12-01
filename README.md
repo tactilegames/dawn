@@ -1,7 +1,8 @@
 # Tactile's Dawn fork
 
 Google's [Dawn](https://dawn.googlesource.com/dawn) (WebGPU) with fixes upstream has not taken yet,
-most of them to its OpenGL ES backend, and Android and Windows x64 builds of it.
+most of them to its OpenGL ES backend, and builds for Android, Apple (iOS and macOS xcframework),
+Linux x64, macOS (arm64 and x64), Windows x64, and headers.
 
 ## Branches
 
@@ -13,27 +14,40 @@ most of them to its OpenGL ES backend, and Android and Windows x64 builds of it.
 
 ## Releases
 
-A pull request into a `gles/*` branch builds every Android ABI and Windows x64, and runs our end2end
-tests on Windows' software adapter. A merge that leaves the branch with changes to Dawn itself (not
-only the tooling), other than one changing only `tactile/*.md`, publishes the merged commit as [release](../../releases)
-`dawn-<first 8>-tactile.<n>` (Android-only releases before that were named
-`dawn-android-<first 8>-gles.<n>`; the count continues). A release is never replaced. Each release
-contains:
+A pull request into a `gles/*` branch builds every platform (Android ABIs + headers, Apple
+xcframework, Linux x64, macOS arm64 and x64, Windows x64) and runs our end2end tests on Windows'
+software adapter (WARP, D3D12 and D3D11). A merge that leaves the branch with changes to Dawn itself
+(not only the tooling), other than one changing only `tactile/*.md`, publishes the merged commit as
+[release](../../releases) `dawn-<first 8>-tactile.<n>` (Android-only releases before that were named
+`dawn-android-<first 8>-gles.<n>`; the count continues; `tactile.4` added Windows x64 and
+`tactile.5` added the remaining platforms so every platform comes from one release). A release is
+never replaced. Each release matches Google's filenames and layouts, with a `licenses/` folder in
+each archive:
 
-- `dawn-android-<rev>.tar.gz`, laid out like Google's own `dawn-android-<rev>.tar.gz` release asset:
+- `dawn-android-<rev>.tar.gz`:
   - `arm64-v8a/`, `armeabi-v7a/`, `x86/`, `x86_64/`: the static `libwebgpu_dawn.a` for each ABI,
     built with Dawn's own mobile CMake recipe (android-26)
   - `patches/`: our changes on top of `<rev>`, as `git format-patch` files
   - `licenses/`: Dawn's license and the license notices of every third-party component compiled into
     the libraries
-- `Dawn-<rev>-windows-latest-Release.tar.gz`, laid out like Google's own asset of that name and built
-  with Dawn's own Windows recipe (GitHub's `windows-latest`, Release) and MSVC 14.44, so any MSVC from
-  14.44 on links it, plus `licenses/`; it includes Dawn's headers (`include/`)
+- `dawn-headers-<rev>.tar.gz`: headers installed from the `arm64-v8a` mobile build
+  (`dawn-headers/include/`), plus `licenses/`
+- `dawn-apple-<rev>.xcframework.tar.gz`: Apple xcframework (iOS arm64, iOS simulator universal
+  arm64/x86_64, macOS universal arm64/x86_64), built with Dawn's mobile-apple recipe, plus
+  `licenses/`
+- `Dawn-<rev>-ubuntu-latest-Release.tar.gz`: Linux x64 built inside `dockcross/manylinux_2_28-x64`
+  (glibc 2.28) with GCC and Dawn's CI recipe, including `include/` and `licenses/`
+- `Dawn-<rev>-macos-latest-Release.tar.gz` (arm64) and `Dawn-<rev>-macos-15-intel-Release.tar.gz`
+  (x64): built with clang (`MACOSX_DEPLOYMENT_TARGET=13.0`) and Dawn's CI recipe, including
+  `include/` and `licenses/`
+- `Dawn-<rev>-windows-latest-Release.tar.gz`: built on `windows-latest` with Dawn's CI recipe and
+  MSVC 14.44 (so any MSVC from 14.44 on links it), including `include/` and `licenses/`
 - `SHA256SUMS`
 - `LICENSE`: Dawn's license
 
-For Android, use the headers from Google's `dawn-headers-<rev>.tar.gz` for the same revision; the
-Windows archive has its own. The fixes change no public header.
+Each desktop archive includes its own headers (`include/`). For Android and the Apple xcframework,
+use `dawn-headers-<rev>.tar.gz` from the same release (or Google's for the same revision: the fixes
+change no public header).
 
 ## The fixes
 
