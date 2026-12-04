@@ -418,6 +418,7 @@ if (DAWN_ENABLE_VULKAN)
         "white_box/InternalResourceUsageTests.cpp"
         "white_box/InternalStorageBufferBindingTests.cpp"
         "white_box/QueryInternalShaderTests.cpp"
+        "white_box/VulkanBufferUploadTests.cpp"
     )
 
     if (UNIX AND NOT ANDROID AND NOT APPLE)

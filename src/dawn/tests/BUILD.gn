@@ -836,6 +836,7 @@ source_set("white_box_tests_sources") {
 
   if (dawn_enable_vulkan) {
     deps += [ "${dawn_vulkan_headers_dir}:vulkan_headers" ]
+    sources += [ "white_box/VulkanBufferUploadTests.cpp" ]
 
     if (is_chromeos || is_linux) {
       sources += [

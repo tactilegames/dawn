@@ -35,6 +35,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/cleanup/cleanup.h"
 #include "partition_alloc/pointers/raw_ptr.h"
 #include "src/dawn/common/GPUInfo.h"
 #include "src/dawn/native/ChainUtils.h"
@@ -192,33 +193,26 @@ MemoryKind GetMemoryKindFor(wgpu::BufferUsage bufferUsage) {
     return requestKind;
 }
 
-// Returns a Vulkan spec compliant memory range by aligning `offset` down and `size` up to multiples
-// of `nonCoherentAtomSize`.
-VkMappedMemoryRange GetMappedMemoryRange(const ResourceMemoryAllocation& allocation,
-                                         size_t offset,
-                                         size_t size,
-                                         size_t nonCoherentAtomSize) {
+}  // namespace
+
+VkMappedMemoryRange Buffer::GetMappedMemoryRange(const ResourceMemoryAllocation& allocation,
+                                                 VkDeviceSize offset,
+                                                 VkDeviceSize size,
+                                                 size_t nonCoherentAtomSize) {
     DAWN_CHECK(IsAligned(allocation.GetOffset(), nonCoherentAtomSize));
 
-    // `offset` must always be a multiple of nonCoherentAtomSize. `size` must either be a multiple
-    // of nonCoherentAtomSize or offset+size must be equal to the size of the allocation.
-    size_t fullOffset = checked_cast<size_t>(allocation.GetOffset()) + offset;
-    size_t alignedOffset = AlignDown(fullOffset, nonCoherentAtomSize);
-    size_t alignedSize = Align(size + (fullOffset - alignedOffset), nonCoherentAtomSize);
-
-    size_t allocationSize = checked_cast<size_t>(allocation.GetInfo().mRequestedSize);
-    if (alignedOffset + alignedSize > allocationSize) {
-        alignedSize = allocationSize - alignedOffset;
-    }
+    const auto* heap = ToBackend(allocation.GetResourceHeap());
+    const VkDeviceSize start = allocation.GetOffset() + offset;
+    const VkDeviceSize alignedStart = AlignDown(start, nonCoherentAtomSize);
+    const VkDeviceSize alignedEnd =
+        std::min(Align(start + size, nonCoherentAtomSize), heap->GetSize());
 
     return VkMappedMemoryRange{.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
                                .pNext = nullptr,
-                               .memory = ToBackend(allocation.GetResourceHeap())->GetMemory(),
-                               .offset = alignedOffset,
-                               .size = alignedSize};
+                               .memory = heap->GetMemory(),
+                               .offset = alignedStart,
+                               .size = alignedEnd - alignedStart};
 }
-
-}  // namespace
 
 // static
 ResultOrError<Ref<Buffer>> Buffer::Create(Device* device,
@@ -459,6 +453,14 @@ VkBuffer Buffer::GetHandle() const {
     return mHandle;
 }
 
+bool Buffer::IsHostVisibleForTesting() const {
+    return mHostVisible;
+}
+
+void Buffer::DidSubmitHostWriteBarrier() {
+    mHostWriteBarrierSubmitted = true;
+}
+
 void Buffer::TransitionUsageNow(CommandRecordingContext* recordingContext,
                                 wgpu::BufferUsage usage,
                                 wgpu::ShaderStage shaderStage) {
@@ -544,6 +546,7 @@ BufferBarrier Buffer::TrackUsageAndGetResourceBarrier(wgpu::BufferUsage usage,
         }
 
         if (!isMapUsage) {
+            mHostWriteBarrierSubmitted = false;
             mLastWriteUsage = usage;
             mLastWriteShaderStage = shaderStage;
 
@@ -649,106 +652,105 @@ MaybeError Buffer::UploadData(uint64_t bufferOffset, Span<const std::byte> data)
 
     // Check if the buffer might have pending writes on the GPU. Even if the write workload has
     // finished, the write may still need a barrier to make the write available. For MapWrite
-    // buffers we know the GPU->HOST barrier was eagerly inserted. For other buffers we don't know
-    // if the right barrier was inserted and assume it wasn't.
-    const bool hasPendingWrites = !(GetInternalUsage() & wgpu::BufferUsage::MapWrite ||
-                                    mLastWriteUsage == wgpu::BufferUsage::None);
+    // buffers a GPU->HOST barrier is inserted eagerly. For staged uploads, the queue records a
+    // barrier at submit, and the usage serial tells us when that submission has finished.
+    const bool hasMapWrite = GetInternalUsage() & wgpu::BufferUsage::MapWrite;
+    const bool hasPendingWrites =
+        !(hasMapWrite || mHostWriteBarrierSubmitted || mLastWriteUsage == wgpu::BufferUsage::None);
 
     if (isInUse || hasPendingWrites || !mHostVisible) {
-        // Write to scratch buffer and copy into final destination buffer.
-        return BufferBase::UploadData(bufferOffset, data);
+        DAWN_TRY(BufferBase::UploadData(bufferOffset, data));
+        if (mHostVisible && !hasMapWrite) {
+            ToBackend(device->GetQueue())
+                ->GetPendingRecordingContext(Queue::SubmitMode::Passive)
+                ->stagedUploadBuffersForHostTransition.insert(this);
+        }
+        return {};
     }
 
     // Buffer does not have any pending uses and is CPU writable. We can map the buffer directly
     // and write the contents, skipping the scratch buffer.
 
-    // If the buffer needs initialization request the full buffer is mapped.
-    bool needsZeroInitialization = NeedsInitialization() && data.size() < GetSize();
-    uint64_t mapSize = needsZeroInitialization ? mAllocatedSize.value() : data.size();
-    uint64_t mapOffset = needsZeroInitialization ? 0 : bufferOffset;
+    const bool needsZeroInitialization = NeedsInitialization() && data.size() < GetSize();
+    const uint64_t mapSize = needsZeroInitialization ? mAllocatedSize.value() : data.size();
+    const uint64_t mapOffset = needsZeroInitialization ? 0 : bufferOffset;
 
-    return MapMemoryAndPerformOperation(  //
+    DAWN_TRY(MapMemoryAndPerformOperation(
         checked_cast<size_t>(mapOffset), checked_cast<size_t>(mapSize),
         [&](Span<std::byte> mapped) {
-            size_t dstOffset = 0;
             if (needsZeroInitialization) {
-                DAWN_ASSERT(mapped.size() == mAllocatedSize);
-                mapped.FillBytes(std::byte(0x0));
-                GetDevice()->IncrementLazyClearCountForTesting();
-                dstOffset = checked_cast<size_t>(bufferOffset);
+                mapped.FillBytes(std::byte(0));
             }
-            // The buffer is always initialized here, either by explicit zero initialization above
-            // or memcpy below.
-            SetInitialized(true);
-
-            mapped.subspan(dstOffset).CopyPrefixFrom(data);
-        });
+            mapped.subspan(checked_cast<size_t>(bufferOffset - mapOffset)).CopyPrefixFrom(data);
+        }));
+    if (needsZeroInitialization) {
+        GetDevice()->IncrementLazyClearCountForTesting();
+    }
+    SetInitialized(true);
+    return {};
 }
 
 template <typename F>
 MaybeError Buffer::MapMemoryAndPerformOperation(size_t requestedOffset,
                                                 size_t requestedSize,
                                                 F&& op) {
+    DAWN_ASSERT(requestedSize > 0);
     Device* device = ToBackend(GetDevice());
-    const bool isMappable = GetInternalUsage() & kMappableBufferUsages;
 
     DAWN_ASSERT(mHostVisible);
     DAWN_ASSERT(GetLastUsageSerial() <= device->GetQueue()->GetCompletedCommandSerial());
 
-    VkDeviceMemory deviceMemory = ToBackend(mMemoryAllocation.GetResourceHeap())->GetMemory();
-    Span<std::byte> memory;
-    size_t realOffset = requestedOffset;
+    const auto* heap = ToBackend(mMemoryAllocation.GetResourceHeap());
+    const VkDeviceMemory deviceMemory = heap->GetMemory();
+    const VkDeviceSize uploadOffset = mMemoryAllocation.GetOffset() + requestedOffset;
+    VkDeviceSize mapOffset = uploadOffset;
+    VkDeviceSize mapSize = requestedSize;
+    VkMappedMemoryRange cacheRange = {};
+    if (!mHostCoherent) {
+        const size_t atomSize =
+            checked_cast<size_t>(device->GetDeviceInfo().properties.limits.nonCoherentAtomSize);
+        cacheRange =
+            GetMappedMemoryRange(mMemoryAllocation, requestedOffset, requestedSize, atomSize);
+        mapOffset = cacheRange.offset;
+        mapSize = cacheRange.size;
+    }
 
-    if (isMappable) {
-        // Mappable buffers are already persistently mapped.
-        memory = mMemoryAllocation.GetMappedSpan();
-    } else {
+    bool temporarilyMapped = false;
+    absl::Cleanup unmap = [&] {
+        if (temporarilyMapped) {
+            device->fn.UnmapMemory(device->GetVkDevice(), deviceMemory);
+        }
+    };
+
+    Span<std::byte> memory = mMemoryAllocation.GetMappedSpan();
+    size_t writeOffset = requestedOffset;
+    if (!(GetInternalUsage() & kMappableBufferUsages)) {
         // TODO(crbug.com/dawn/774): Persistently map frequently updated buffers instead of
         // mapping/unmapping each time.
-        VkDeviceSize offset = mMemoryAllocation.GetOffset();
-        VkDeviceSize mapSize = mAllocatedSize.value();
-        if (mHostCoherent) {
-            // We can map only the part of the buffer we need to upload the data.
-            // We avoid this for non-coherent memory as the mapping needs to be aligned to
-            // nonCoherentAtomSize.
-            offset += requestedOffset;
-            mapSize = requestedSize;
-            realOffset = 0;
-        }
-
         void* mappedPointer;
-        DAWN_TRY(CheckVkSuccess(device->fn.MapMemory(device->GetVkDevice(), deviceMemory, offset,
-                                                     mapSize, 0, &mappedPointer),
-                                "vkMapMemory"));
-        // SAFETY: A successful call to vkMapMemory returns a pointer to `size` bytes of mapped
-        // data. (of the full allocation when size == VK_WHOLE_SIZE).
+        DAWN_TRY(CheckVkOOMThenSuccess(
+            device->fn.MapMemory(device->GetVkDevice(), deviceMemory, mapOffset, mapSize, 0,
+                                 &mappedPointer),
+            "vkMapMemory"));
+        temporarilyMapped = true;
+        // SAFETY: A successful call to vkMapMemory returns a pointer to mapSize bytes.
         memory = DAWN_UNSAFE_BUFFERS(
             {static_cast<std::byte*>(mappedPointer), checked_cast<size_t>(mapSize)});
+        writeOffset = checked_cast<size_t>(uploadOffset - mapOffset);
     }
-
-    VkMappedMemoryRange mappedMemoryRange = {};
-    mappedMemoryRange.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-    mappedMemoryRange.memory = deviceMemory;
-    mappedMemoryRange.offset = mMemoryAllocation.GetOffset();
-    mappedMemoryRange.size = mAllocatedSize.value();
-    if (!mHostCoherent) {
-        // For non-coherent memory we need to explicitly invalidate the memory range to make
-        // available GPU writes visible.
-        device->fn.InvalidateMappedMemoryRanges(device->GetVkDevice(), 1, &mappedMemoryRange);
-    }
-
-    // Pass a span that is exactly the offset/size requested even if a larger range was mapped.
-    op(memory.subspan(checked_cast<size_t>(realOffset), checked_cast<size_t>(requestedSize)));
 
     if (!mHostCoherent) {
-        // For non-coherent memory we need to explicitly flush the memory range to make the host
-        // write visible.
-        // TODO(crbug.com/dawn/774): Batch the flush calls instead of doing one per writeBuffer.
-        device->fn.FlushMappedMemoryRanges(device->GetVkDevice(), 1, &mappedMemoryRange);
+        DAWN_TRY(CheckVkOOMThenSuccess(
+            device->fn.InvalidateMappedMemoryRanges(device->GetVkDevice(), 1, &cacheRange),
+            "vkInvalidateMappedMemoryRanges"));
     }
 
-    if (!isMappable) {
-        device->fn.UnmapMemory(device->GetVkDevice(), deviceMemory);
+    op(memory.subspan(writeOffset, requestedSize));
+
+    if (!mHostCoherent) {
+        DAWN_TRY(CheckVkOOMThenSuccess(
+            device->fn.FlushMappedMemoryRanges(device->GetVkDevice(), 1, &cacheRange),
+            "vkFlushMappedMemoryRanges"));
     }
     return {};
 }
