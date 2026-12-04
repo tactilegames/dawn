@@ -448,6 +448,83 @@ TEST_P(RenderPassTest, ClearMultisubresourceAfterWriteDepth16Unorm) {
     }
 }
 
+// Regression test for OpenGL framebuffer caching: destroying a render target and creating a new
+// one (which may reuse the freed GL texture handle) must invalidate any cached FBO referencing it.
+TEST_P(RenderPassTest, DestroyAndRecreateRenderTarget) {
+    wgpu::TextureDescriptor desc;
+    desc.format = wgpu::TextureFormat::RGBA8Unorm;
+    desc.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::CopySrc;
+    desc.size = {4, 4, 1};
+
+    wgpu::Texture first = device.CreateTexture(&desc);
+    {
+        wgpu::CommandEncoder encoder = device.CreateCommandEncoder();
+        utils::ComboRenderPassDescriptor renderPass({first.CreateView()});
+        renderPass.cColorAttachments[0].clearValue = {1.0f, 0.0f, 0.0f, 1.0f};
+        renderPass.cColorAttachments[0].loadOp = wgpu::LoadOp::Clear;
+        renderPass.cColorAttachments[0].storeOp = wgpu::StoreOp::Store;
+        wgpu::RenderPassEncoder pass = encoder.BeginRenderPass(&renderPass);
+        pass.End();
+        wgpu::CommandBuffer commands = encoder.Finish();
+        queue.Submit(1, &commands);
+    }
+    first.Destroy();
+
+    desc.size = {8, 8, 1};
+    wgpu::Texture second = device.CreateTexture(&desc);
+    {
+        wgpu::CommandEncoder encoder = device.CreateCommandEncoder();
+        utils::ComboRenderPassDescriptor renderPass({second.CreateView()});
+        renderPass.cColorAttachments[0].clearValue = {0.0f, 1.0f, 0.0f, 1.0f};
+        renderPass.cColorAttachments[0].loadOp = wgpu::LoadOp::Clear;
+        renderPass.cColorAttachments[0].storeOp = wgpu::StoreOp::Store;
+        wgpu::RenderPassEncoder pass = encoder.BeginRenderPass(&renderPass);
+        pass.End();
+        wgpu::CommandBuffer commands = encoder.Finish();
+        queue.Submit(1, &commands);
+    }
+
+    EXPECT_PIXEL_RGBA8_EQ(utils::RGBA8::kGreen, second, 0, 0);
+    EXPECT_PIXEL_RGBA8_EQ(utils::RGBA8::kGreen, second, 7, 7);
+}
+
+// Regression test for OpenGL framebuffer cache LRU eviction (>64 distinct render targets).
+TEST_P(RenderPassTest, ManyDistinctRenderTargetsExceedingFramebufferCache) {
+    constexpr uint32_t kTargetCount = 72;
+    wgpu::TextureDescriptor desc;
+    desc.format = wgpu::TextureFormat::RGBA8Unorm;
+    desc.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::CopySrc;
+    desc.size = {4, 4, 1};
+
+    std::vector<wgpu::Texture> targets;
+    targets.reserve(kTargetCount);
+    wgpu::CommandEncoder encoder = device.CreateCommandEncoder();
+    for (uint32_t i = 0; i < kTargetCount; ++i) {
+        targets.push_back(device.CreateTexture(&desc));
+        utils::ComboRenderPassDescriptor renderPass({targets.back().CreateView()});
+        renderPass.cColorAttachments[0].clearValue = {
+            (i % 2 == 0) ? 1.0f : 0.0f, (i % 2 == 1) ? 1.0f : 0.0f, 0.0f, 1.0f};
+        renderPass.cColorAttachments[0].loadOp = wgpu::LoadOp::Clear;
+        renderPass.cColorAttachments[0].storeOp = wgpu::StoreOp::Store;
+        wgpu::RenderPassEncoder pass = encoder.BeginRenderPass(&renderPass);
+        pass.End();
+    }
+    // Re-render into the evicted first target to verify recreation after eviction.
+    {
+        utils::ComboRenderPassDescriptor renderPass({targets[0].CreateView()});
+        renderPass.cColorAttachments[0].clearValue = {0.0f, 0.0f, 1.0f, 1.0f};
+        renderPass.cColorAttachments[0].loadOp = wgpu::LoadOp::Clear;
+        renderPass.cColorAttachments[0].storeOp = wgpu::StoreOp::Store;
+        wgpu::RenderPassEncoder pass = encoder.BeginRenderPass(&renderPass);
+        pass.End();
+    }
+    wgpu::CommandBuffer commands = encoder.Finish();
+    queue.Submit(1, &commands);
+
+    EXPECT_PIXEL_RGBA8_EQ(utils::RGBA8::kBlue, targets[0], 0, 0);
+    EXPECT_PIXEL_RGBA8_EQ(utils::RGBA8::kGreen, targets[kTargetCount - 1], 0, 0);
+}
+
 DAWN_INSTANTIATE_TEST(
     RenderPassTest,
     D3D11Backend(),
