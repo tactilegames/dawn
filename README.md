@@ -65,6 +65,7 @@ use `dawn-headers-<rev>.tar.gz` from the same release when it ships one, or Goog
 | Offer an sRGB window surface without `EGL_KHR_no_config_context` where `EGL_KHR_gl_colorspace` is present. | OpenGL ES, OpenGL (EGL) | `gles.3` |
 | Without validation, look up each rewritten indirect draw's arguments by its own index. D3D12 rewrites only draws whose pipeline reads `vertex_index` or `instance_index`, OpenGL only indexed ones; a pass that also had plain indirect draws read past the rewritten ones and crashed (crbug.com/495489174). The bookkeeping changed in D3D11, D3D12, Metal, Vulkan and OpenGL, the backends that use it; only the listed ones rewrite draws without validation. | D3D12, OpenGL, OpenGL ES | `tactile.4` |
 | Without validation, rewrite the indirect draws of a render bundle too: a bundle's draws that needed rewriting were never rewritten, and the backend looked up arguments nobody wrote. | D3D12, OpenGL, OpenGL ES | `tactile.4` |
+| Resume direct CPU uploads to host-visible buffers once the staged copy and its host barrier complete. | Vulkan | `tactile.6` |
 
 Each is meant for upstream. Once upstream has them all, this repository stops publishing.
 
