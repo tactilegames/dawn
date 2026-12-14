@@ -254,6 +254,24 @@ MaybeError FramebufferTextureHelper(const OpenGLFunctions& gl,
 
 }  // namespace
 
+MaybeError AttachToFramebuffer(const OpenGLFunctions& gl,
+                               GLenum target,
+                               const FramebufferAttachment& attachment) {
+    if (attachment.renderbuffer) {
+        DAWN_GL_TRY(gl, FramebufferRenderbuffer(target, attachment.attachment, GL_RENDERBUFFER,
+                                                attachment.handle));
+        return {};
+    }
+    if (attachment.multisampleRenderToTextureSamples != 0) {
+        DAWN_GL_TRY(gl, FramebufferTexture2DMultisampleEXT(
+                            target, attachment.attachment, attachment.textarget, attachment.handle,
+                            attachment.mipLevel, attachment.multisampleRenderToTextureSamples));
+        return {};
+    }
+    return FramebufferTextureHelper(gl, attachment.textarget, target, attachment.attachment,
+                                    attachment.handle, attachment.mipLevel, attachment.arrayLayer);
+}
+
 // Texture
 
 // static
@@ -349,6 +367,19 @@ Texture::Texture(Device* device,
 
 Texture::~Texture() {}
 
+bool Texture::CanCacheFramebuffers() const {
+    if (mDefaultFramebufferAlias != nullptr) {
+        return true;
+    }
+    // Mutable glTexImage*D textures can become framebuffer-incomplete when sampled with a
+    // restricted mip range (GL_TEXTURE_BASE_LEVEL/MAX_LEVEL); keep the per-pass check for them.
+    if (!IsRenderbuffer() && mTarget != GL_TEXTURE_2D_MULTISAMPLE &&
+        !GetGLFormat().isSupportedForTextureStorage) {
+        return false;
+    }
+    return mOwnsHandle == OwnsHandle::Yes && GetSharedResourceMemoryContents() == nullptr;
+}
+
 bool Texture::IsRenderbuffer() const {
     return ((GetUsage() & wgpu::TextureUsage::TransientAttachment) != 0) &&
            GetFormat().HasDepthOrStencil();
@@ -361,7 +392,9 @@ void Texture::DestroyImpl(DestroyReason reason) {
             IgnoreErrors(ToBackend(GetDevice())
                              ->EnqueueDestroyGL(
                                  this, &Texture::GetRenderbufferHandle, reason,
-                                 [](const OpenGLFunctions& gl, GLuint handle) -> MaybeError {
+                                 [device = ToBackend(GetDevice())](const OpenGLFunctions& gl,
+                                                                   GLuint handle) -> MaybeError {
+                                     device->ForgetFramebuffersUsing(gl, handle, true);
                                      DAWN_GL_TRY_IGNORE_ERRORS(gl, DeleteRenderbuffers(1, &handle));
                                      return {};
                                  }));
@@ -369,7 +402,9 @@ void Texture::DestroyImpl(DestroyReason reason) {
             IgnoreErrors(ToBackend(GetDevice())
                              ->EnqueueDestroyGL(
                                  this, &Texture::GetTextureHandle, reason,
-                                 [](const OpenGLFunctions& gl, GLuint handle) -> MaybeError {
+                                 [device = ToBackend(GetDevice())](const OpenGLFunctions& gl,
+                                                                   GLuint handle) -> MaybeError {
+                                     device->ForgetFramebuffersUsing(gl, handle, false);
                                      DAWN_GL_TRY_IGNORE_ERRORS(gl, DeleteTextures(1, &handle));
                                      return {};
                                  }));
@@ -852,7 +887,9 @@ void TextureView::DestroyImpl(DestroyReason reason) {
         IgnoreErrors(
             ToBackend(GetDevice())
                 ->EnqueueDestroyGL(this, &TextureView::GetTextureHandle, reason,
-                                   [](const OpenGLFunctions& gl, GLuint handle) -> MaybeError {
+                                   [device = ToBackend(GetDevice())](const OpenGLFunctions& gl,
+                                                                     GLuint handle) -> MaybeError {
+                                       device->ForgetFramebuffersUsing(gl, handle, false);
                                        DAWN_GL_TRY_IGNORE_ERRORS(gl, DeleteTextures(1, &handle));
                                        return {};
                                    }));
@@ -878,6 +915,14 @@ MaybeError TextureView::BindToFramebuffer(const OpenGLFunctions& gl,
                                           GLenum attachment,
                                           GLuint layer,
                                           std::optional<uint32_t> passSampleCount) {
+    return AttachToFramebuffer(gl, target,
+                               GetFramebufferAttachment(attachment, layer, passSampleCount));
+}
+
+FramebufferAttachment TextureView::GetFramebufferAttachment(
+    GLenum attachment,
+    GLuint layer,
+    std::optional<uint32_t> passSampleCount) const {
     DAWN_ASSERT(layer < static_cast<GLuint>(GetSingleSubresourceVirtualSize().depthOrArrayLayers));
 
     if (ToBackend(GetTexture())->IsRenderbuffer()) {
@@ -885,9 +930,12 @@ MaybeError TextureView::BindToFramebuffer(const OpenGLFunctions& gl,
         DAWN_ASSERT(GetBaseMipLevel() == 0 && GetLevelCount() == 1);
         DAWN_ASSERT(GetBaseArrayLayer() == 0 && GetLayerCount() == 1);
 
-        GLuint handle = ToBackend(GetTexture())->GetRenderbufferHandle();
-        DAWN_GL_TRY(gl, FramebufferRenderbuffer(target, attachment, GL_RENDERBUFFER, handle));
-        return {};
+        FramebufferAttachment result;
+        result.attachment = attachment;
+        result.handle = ToBackend(GetTexture())->GetRenderbufferHandle();
+        result.renderbuffer = true;
+        result.cacheable = ToBackend(GetTexture())->CanCacheFramebuffers();
+        return result;
     }
 
     // Use the base texture where possible to minimize the amount of copying required on GLES.
@@ -918,15 +966,21 @@ MaybeError TextureView::BindToFramebuffer(const OpenGLFunctions& gl,
 
     DAWN_ASSERT(textureHandle != 0);
 
+    FramebufferAttachment result;
+    result.attachment = attachment;
+    result.handle = textureHandle;
+    result.textarget = textarget;
+    result.mipLevel = mipLevel;
+    result.arrayLayer = arrayLayer;
     if (passSampleCount.has_value() && passSampleCount.value() != GetTexture()->GetSampleCount()) {
-        DAWN_GL_TRY(gl,
-                    FramebufferTexture2DMultisampleEXT(target, attachment, textarget, textureHandle,
-                                                       mipLevel, *passSampleCount));
-        return {};
+        result.multisampleRenderToTextureSamples = static_cast<GLsizei>(*passSampleCount);
     }
-
-    return FramebufferTextureHelper(gl, textarget, target, attachment, textureHandle, mipLevel,
-                                    arrayLayer);
+    // Exclude multisampled-render-to-texture passes from the cache so drivers do not retain
+    // implicit full-size multisample buffers across up to kMaxCachedFramebuffers entries.
+    bool ownerCacheable = ToBackend(GetTexture())->CanCacheFramebuffers() &&
+                          (!useOwnView || mOwnsHandle == OwnsHandle::Yes);
+    result.cacheable = ownerCacheable && result.multisampleRenderToTextureSamples == 0;
+    return result;
 }
 
 GLenum TextureView::GetInternalFormat() const {

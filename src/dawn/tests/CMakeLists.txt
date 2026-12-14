@@ -109,6 +109,7 @@ set(end2end_sources
     "end2end/BufferTests.cpp"
     "end2end/BufferViewTests.cpp"
     "end2end/BufferZeroInitTests.cpp"
+    "end2end/ClearAfterInvalidateTests.cpp"
     "end2end/ClipDistancesTests.cpp"
     "end2end/ClipSpaceTests.cpp"
     "end2end/ColorStateTests.cpp"
