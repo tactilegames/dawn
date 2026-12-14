@@ -86,6 +86,14 @@ class Texture final : public TextureBase {
             GLuint handle,
             OwnsHandle ownsHandle);
 
+    // A texture that uses `storage`'s GL texture instead of allocating its own, and never deletes
+    // it: the GLES swapchain hands one out per frame over storage it keeps.
+    static Ref<Texture> CreateAlias(Device* device,
+                                    const UnpackedPtr<TextureDescriptor>& descriptor,
+                                    Ref<Texture> storage);
+
+    uint64_t ComputeEstimatedByteSize() const override;
+
     GLuint GetTextureHandle() const;
     GLuint GetRenderbufferHandle() const;
     GLenum GetGLTarget() const;
@@ -117,6 +125,7 @@ class Texture final : public TextureBase {
     GLuint mRenderbufferHandle;
     OwnsHandle mOwnsHandle = OwnsHandle::No;
     GLenum mTarget;
+    Ref<Texture> mStorage;
     // Owned by the swapchain, which clears both before the frame's texture is destroyed.
     raw_ptr<DefaultFramebufferAlias> mDefaultFramebufferAlias = nullptr;
     raw_ptr<DefaultFramebufferAlias> mWindowDepthStencilOf = nullptr;

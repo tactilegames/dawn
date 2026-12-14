@@ -323,6 +323,10 @@ if (DAWN_ENABLE_OPENGLES)
     list(APPEND end2end_sources
         "end2end/GLExplicitExtensionsTests.cpp"
     )
+    if (ANDROID)
+        list(APPEND end2end_sources "end2end/SwapChainEGLTests.cpp")
+        list(APPEND end2end_conditional_private_platform_depends mediandk)
+    endif()
 endif()
 
 add_library(dawn_end2end_test_objects OBJECT ${end2end_sources})

@@ -782,6 +782,10 @@ source_set("end2end_tests_sources") {
 
   if (dawn_enable_opengles) {
     sources += [ "end2end/GLExplicitExtensionsTests.cpp" ]
+    if (is_android) {
+      sources += [ "end2end/SwapChainEGLTests.cpp" ]
+      libs += [ "mediandk" ]
+    }
   }
 }
 

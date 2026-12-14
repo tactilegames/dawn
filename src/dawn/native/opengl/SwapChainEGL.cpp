@@ -182,6 +182,11 @@ MaybeError SwapChainEGL::PresentImpl() {
     EGLDisplay display = device->GetEGLDisplay();
     const EGLFunctions& egl = device->GetEGL(false);
 
+    if (!mFrameInWindow) {
+        // Flush deferred texture creation/clears before ensuring lazy initialization and blitting.
+        DAWN_TRY(device->FlushPendingGLCommands());
+    }
+
     // Do the reverse-Y blit from the fake surface texture to the default framebuffer.
     {
         auto surfaceCurrent = device->GetContext()->SetCurrentSurfaceScope(mEGLSurface);
@@ -202,8 +207,14 @@ MaybeError SwapChainEGL::PresentImpl() {
             egl.SwapBuffers(display, mEGLSurface);
             mTexture->APIDestroy();
             mTexture = nullptr;
+            mTextureView = nullptr;
             return {};
         }
+
+        // Reused fallback storage carries the pixels from two frames ago: lazy-clear if untouched
+        // or discarded before blitting to the window.
+        DAWN_TRY(
+            mTexture->EnsureSubresourceContentInitialized(gl, mTexture->GetAllSubresources()));
 
         // The blit framebuffer is kept across presents (and handed to the next swapchain of this
         // device on reconfigure): some drivers (PowerVR GE8320) block in glDeleteFramebuffers
@@ -234,6 +245,7 @@ MaybeError SwapChainEGL::PresentImpl() {
 
     mTexture->APIDestroy();
     mTexture = nullptr;
+    mTextureView = nullptr;
 
     return {};
 }
@@ -262,6 +274,7 @@ ResultOrError<SwapChainTextureInfo> SwapChainEGL::GetCurrentTextureImpl() {
     }
 
     if (mFrameInWindow) {
+        ReleaseFallbackStorage();
         Device* device = ToBackend(GetDevice());
         // The backing texture outlives the frame: only render passes that cannot draw into the
         // window, and copies that read the frame, touch it.
@@ -289,8 +302,15 @@ ResultOrError<SwapChainTextureInfo> SwapChainEGL::GetCurrentTextureImpl() {
         texture = std::move(frame);
         device->GetContext()->SetFrameSurface(mEGLSurface);
     } else {
-        // Create the fake surface texture that we'll blit from.
-        DAWN_TRY_ASSIGN(texture, GetDevice()->CreateTexture(&desc));
+        // Keep the storage, but give each frame its own texture lifetime and clear state.
+        Ref<Texture>& storage = mStorage[mNextStorage];
+        mNextStorage = (mNextStorage + 1) % mStorage.size();
+        if (storage == nullptr) {
+            Ref<TextureBase> created;
+            DAWN_TRY_ASSIGN(created, GetDevice()->CreateTexture(&desc));
+            storage = ToBackend(created);
+        }
+        texture = Texture::CreateAlias(ToBackend(GetDevice()), Unpack(&desc), storage);
     }
     DAWN_TRY_ASSIGN(view, GetDevice()->CreateTextureView(texture.Get()));
 
@@ -321,7 +341,18 @@ void SwapChainEGL::DetachFromSurfaceImpl() {
     if (mTexture != nullptr) {
         mTexture->APIDestroy();
         mTexture = nullptr;
-        mTextureView = nullptr;
+    }
+    mTextureView = nullptr;
+
+    ReleaseFallbackStorage();
+}
+
+void SwapChainEGL::ReleaseFallbackStorage() {
+    for (Ref<Texture>& storage : mStorage) {
+        if (storage != nullptr) {
+            storage->APIDestroy();
+            storage = nullptr;
+        }
     }
 }
 
