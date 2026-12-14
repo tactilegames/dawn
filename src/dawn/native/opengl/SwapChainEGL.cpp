@@ -184,11 +184,6 @@ MaybeError SwapChainEGL::PresentImpl() {
     EGLDisplay display = device->GetEGLDisplay();
     const EGLFunctions& egl = device->GetEGL(false);
 
-    if (!mFrameInWindow) {
-        // Flush deferred texture creation/clears before ensuring lazy initialization and blitting.
-        DAWN_TRY(device->FlushPendingGLCommands());
-    }
-
     // Do the reverse-Y blit from the fake surface texture to the default framebuffer.
     {
         auto surfaceCurrent = device->GetContext()->SetCurrentSurfaceScope(mEGLSurface);
@@ -209,14 +204,8 @@ MaybeError SwapChainEGL::PresentImpl() {
             egl.SwapBuffers(display, mEGLSurface);
             mTexture->APIDestroy();
             mTexture = nullptr;
-            mTextureView = nullptr;
             return {};
         }
-
-        // Reused fallback storage carries the pixels from two frames ago: lazy-clear if untouched
-        // or discarded before blitting to the window.
-        DAWN_TRY(
-            mTexture->EnsureSubresourceContentInitialized(gl, mTexture->GetAllSubresources()));
 
         // The blit framebuffer is kept across presents (and handed to the next swapchain of this
         // device on reconfigure): some drivers (PowerVR GE8320) block in glDeleteFramebuffers
@@ -247,7 +236,6 @@ MaybeError SwapChainEGL::PresentImpl() {
 
     mTexture->APIDestroy();
     mTexture = nullptr;
-    mTextureView = nullptr;
 
     return {};
 }
@@ -276,13 +264,6 @@ ResultOrError<SwapChainTextureInfo> SwapChainEGL::GetCurrentTextureImpl() {
     }
 
     if (mFrameInWindow) {
-        // Release any fallback textures allocated during transient surface-size mismatches.
-        for (Ref<Texture>& storage : mStorage) {
-            if (storage != nullptr) {
-                storage->APIDestroy();
-                storage = nullptr;
-            }
-        }
         Device* device = ToBackend(GetDevice());
         // The backing texture outlives the frame: only render passes that cannot draw into the
         // window, and copies that read the frame, touch it.
@@ -310,16 +291,8 @@ ResultOrError<SwapChainTextureInfo> SwapChainEGL::GetCurrentTextureImpl() {
         texture = std::move(frame);
         device->GetContext()->SetFrameSurface(mEGLSurface);
     } else {
-        // Reuse the fake surface texture storage across frames (aliasing two backing textures in
-        // turn) so we don't allocate/delete a GL texture and its render-pass FBO every frame.
-        Ref<Texture>& storage = mStorage[mNextStorage];
-        mNextStorage = (mNextStorage + 1) % mStorage.size();
-        if (storage == nullptr) {
-            Ref<TextureBase> created;
-            DAWN_TRY_ASSIGN(created, GetDevice()->CreateTexture(&desc));
-            storage = ToBackend(created);
-        }
-        texture = Texture::CreateAlias(ToBackend(GetDevice()), Unpack(&desc), storage);
+        // Create the fake surface texture that we'll blit from.
+        DAWN_TRY_ASSIGN(texture, GetDevice()->CreateTexture(&desc));
     }
     DAWN_TRY_ASSIGN(view, GetDevice()->CreateTextureView(texture.Get()));
 
@@ -350,14 +323,7 @@ void SwapChainEGL::DetachFromSurfaceImpl() {
     if (mTexture != nullptr) {
         mTexture->APIDestroy();
         mTexture = nullptr;
-    }
-    mTextureView = nullptr;
-
-    for (Ref<Texture>& storage : mStorage) {
-        if (storage != nullptr) {
-            storage->APIDestroy();
-            storage = nullptr;
-        }
+        mTextureView = nullptr;
     }
 }
 
