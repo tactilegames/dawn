@@ -229,7 +229,7 @@ class TextureBase : public RefCountedWithExternalCount<SharedResource> {
 
     void DumpMemoryStatistics(dawn::native::MemoryDump* dump, const char* prefix) const;
 
-    uint64_t ComputeEstimatedByteSize() const;
+    virtual uint64_t ComputeEstimatedByteSize() const;
 
     template <typename CreateFn>
     ResultOrError<Ref<TextureViewBase>> GetOrCreateViewFromCache(

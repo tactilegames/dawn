@@ -483,8 +483,28 @@ MaybeError ReleaseWindowDepthStencil(const OpenGLFunctions& gl, DefaultFramebuff
 }
 
 GLuint Texture::GetTextureHandle() const {
+    if (mStorage != nullptr) {
+        return mStorage->GetTextureHandle();
+    }
     DAWN_ASSERT(mTextureHandle != 0 && !IsRenderbuffer());
     return mTextureHandle;
+}
+
+// static
+Ref<Texture> Texture::CreateAlias(Device* device,
+                                  const UnpackedPtr<TextureDescriptor>& descriptor,
+                                  Ref<Texture> storage) {
+    DAWN_ASSERT(!storage->IsRenderbuffer());
+    Ref<Texture> texture = AcquireRef(new Texture(device, descriptor, 0, OwnsHandle::No));
+    texture->mStorage = std::move(storage);
+    return texture;
+}
+
+uint64_t Texture::ComputeEstimatedByteSize() const {
+    if (mStorage != nullptr) {
+        return 0;
+    }
+    return TextureBase::ComputeEstimatedByteSize();
 }
 
 GLuint Texture::GetRenderbufferHandle() const {
@@ -618,8 +638,8 @@ MaybeError Texture::ClearTexture(const OpenGLFunctions& gl,
                     }
                     if (gl.IsAtLeastGL(4, 4)) {
                         DAWN_GL_TRY(
-                            gl, ClearTexSubImage(mTextureHandle, static_cast<GLint>(level), 0, 0,
-                                                 static_cast<GLint>(layer), mipSize.width,
+                            gl, ClearTexSubImage(GetTextureHandle(), static_cast<GLint>(level), 0,
+                                                 0, static_cast<GLint>(layer), mipSize.width,
                                                  mipSize.height, mipSize.depthOrArrayLayers,
                                                  glFormat.format, glFormat.type,
                                                  clearValue == TextureBase::ClearValue::Zero

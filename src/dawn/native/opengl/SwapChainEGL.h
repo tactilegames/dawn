@@ -28,6 +28,8 @@
 #ifndef SRC_DAWN_NATIVE_OPENGL_SWAPCHAINEGL_H_
 #define SRC_DAWN_NATIVE_OPENGL_SWAPCHAINEGL_H_
 
+#include <array>
+
 #include "src/dawn/common/egl_platform.h"
 #include "src/dawn/native/SwapChain.h"
 #include "src/dawn/native/opengl/TextureGL.h"
@@ -60,10 +62,14 @@ class SwapChainEGL final : public SwapChainBase {
     Ref<Texture> mTexture;
     Ref<TextureView> mTextureView;
     GLuint mBlitFbo = 0;
+    // Alternate backing textures so the previous present can finish reading its frame.
+    std::array<Ref<Texture>, 2> mStorage;
+    size_t mNextStorage = 0;
     bool mWindowHasDepthStencil = false;
 
     // Deletes the blit framebuffer, if any, on the device's GL queue.
     void DeleteBlitFramebuffer();
+    void ReleaseFallbackStorage();
 
     // Drawing straight into the window (Toggle::GLDrawSwapChainIntoWindow): the frame keeps Dawn's
     // storage order and needs no reverse-Y blit to present; the application mirrors it.
