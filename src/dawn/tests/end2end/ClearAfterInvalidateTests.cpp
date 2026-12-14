@@ -42,11 +42,9 @@ namespace {
 // uninitialized subresource), stale memory can become visible to the application.
 //
 // On a Pixel 4 (Adreno 640) the defect was observed only when the second clear is issued on the
-// same GL framebuffer object that was previously drawn to, cleared and invalidated. Dawn's GL
-// backend uses a fresh framebuffer object per render pass and per lazy clear, so these sequences
-// are expected to pass. These tests guard that, using every pass shape that WebGPU can express
-// around a clear + discard, so that a change in how Dawn manages framebuffers (or a driver with a
-// differently keyed clear cache) is caught on the GLES bots.
+// same GL framebuffer object that was previously drawn to, cleared and invalidated. We retire
+// cached framebuffers on invalidation. Keep testing both explicit and lazy clears when changing
+// this policy. Adapted from dawn-review.googlesource.com/c/dawn/+/355055.
 //
 // Each test primes the texture with a known non-zero pattern (standing in for stale memory), runs
 // a sequence of render passes, then reads the texture back and expects only the final value.

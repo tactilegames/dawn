@@ -1857,6 +1857,10 @@ MaybeError CommandBuffer::ExecuteRenderPass(BeginRenderPassCmd* renderPass,
                 }
                 if (ownsFbo) {
                     DAWN_GL_TRY(gl, DeleteFramebuffers(1, &fbo));
+                } else if (!attachmentsToDiscard.empty()) {
+                    // Some tilers skip a repeated clear on the same invalidated framebuffer
+                    // (crbug.com/550489336). Never return that FBO to the next pass.
+                    ToBackend(GetDevice())->ForgetRenderPassFramebuffer(gl, fbo);
                 } else {
                     DAWN_GL_TRY(gl, BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0));
                 }
