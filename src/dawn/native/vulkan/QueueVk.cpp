@@ -30,6 +30,7 @@
 #include <limits>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include "absl/cleanup/cleanup.h"
 #include "dawn/platform/DawnPlatform.h"
@@ -316,6 +317,37 @@ MaybeError Queue::SubmitPendingCommandsImpl() {
             device, &mRecordingContext, mRecordingContext.mappableBuffersForEagerTransition);
     }
 
+    const auto& stagedUploadBuffers = mRecordingContext.stagedUploadBuffersForHostTransition;
+    if (!stagedUploadBuffers.empty()) {
+        std::vector<VkBufferMemoryBarrier> barriers;
+        barriers.reserve(stagedUploadBuffers.size());
+        for (const Ref<Buffer>& buffer : stagedUploadBuffers) {
+            // An explicitly destroyed buffer can still be referenced by the pending copy.
+            if (buffer->GetHandle() == VK_NULL_HANDLE) {
+                continue;
+            }
+            barriers.push_back({
+                .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .buffer = buffer->GetHandle(),
+                .offset = 0,
+                .size = buffer->GetAllocatedSize(),
+            });
+        }
+        if (!barriers.empty()) {
+            // Partial uploads can leave earlier shader or transfer writes in the same cache atom.
+            // Make all writes to each buffer available to the host before the fence signals.
+            device->fn.CmdPipelineBarrier(
+                mRecordingContext.commandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, checked_cast<uint32_t>(barriers.size()),
+                barriers.data(), 0, nullptr);
+        }
+    }
+
     for (auto texture : mRecordingContext.specialSyncTextures) {
         DAWN_TRY(texture->OnBeforeSubmit(&mRecordingContext));
     }
@@ -355,6 +387,12 @@ MaybeError Queue::SubmitPendingCommandsImpl() {
             });
     }
     timer.RecordMicroseconds("Vulkan.VkQueueSubmitUS");
+
+    for (const Ref<Buffer>& buffer : stagedUploadBuffers) {
+        if (buffer->GetHandle() != VK_NULL_HANDLE) {
+            buffer->DidSubmitHostWriteBarrier();
+        }
+    }
 
     // Enqueue the semaphores before incrementing the serial, so that they can be deleted as
     // soon as the current submission is finished.

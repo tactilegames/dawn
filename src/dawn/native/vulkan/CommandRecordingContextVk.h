@@ -73,6 +73,8 @@ struct CommandRecordingContext {
     // VkSubmit.
     absl::flat_hash_set<Ref<Buffer>> mappableBuffersForEagerTransition;
 
+    absl::flat_hash_set<Ref<Buffer>> stagedUploadBuffersForHostTransition;
+
     // For Device state tracking only.
     VkCommandPool commandPool = VK_NULL_HANDLE;
     bool needsSubmit = false;
