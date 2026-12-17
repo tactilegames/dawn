@@ -484,6 +484,18 @@ MaybeError Surface::Configure(const SurfaceConfiguration* configIn) {
             return ValidateSurfaceConfiguration(GetCurrentDevice(), caps, &config, this);
         }));
 
+    // Retire the active chain's frame resources before taking the replacement device's lock.
+    // A switch to an incompatible physical device can fail and leave the old chain attached.
+    if (mSwapChain && mSwapChain->IsAttached()) {
+        Ref<DeviceBase> owner = mSwapChain->GetDevice();
+        if (owner.Get() == config.device) {
+            DAWN_TRY(mSwapChain->PrepareForRecycling());
+        } else if (owner->GetPhysicalDevice() == config.device->GetPhysicalDevice()) {
+            // Loss of the old device must not be reported against the new one.
+            [[maybe_unused]] bool error = owner->ConsumedError(mSwapChain->PrepareForRecycling());
+        }
+    }
+
     // Reuse either the current swapchain, or the recycled swap chain
     SwapChainBase* previousSwapChain = mSwapChain.Get();
     if (previousSwapChain == nullptr && mRecycledSwapChain != nullptr &&
@@ -551,7 +563,10 @@ MaybeError Surface::Unconfigure() {
         mSwapChain = nullptr;
         // A failed Configure may already have detached the previous swapchain.
         if (mRecycledSwapChain->IsAttached()) {
-            DAWN_TRY(mRecycledSwapChain->PrepareForRecycling());
+            // A failed Configure may have selected a different device from the chain's owner.
+            Ref<DeviceBase> owner = mRecycledSwapChain->GetDevice();
+            [[maybe_unused]] bool error =
+                owner->ConsumedError(mRecycledSwapChain->PrepareForRecycling());
         }
     }
 

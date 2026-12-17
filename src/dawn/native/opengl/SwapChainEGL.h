@@ -70,7 +70,7 @@ class SwapChainEGL final : public SwapChainBase {
     // Deletes the blit framebuffer, if any, on the device's GL queue.
     void DeleteBlitFramebuffer();
     void ReleaseFrameTextures();
-    void ReleaseFallbackStorage();
+    MaybeError RetireFallbackStorage();
 
     // Drawing straight into the window (Toggle::GLDrawSwapChainIntoWindow): the frame keeps Dawn's
     // storage order and needs no reverse-Y blit to present; the application mirrors it.

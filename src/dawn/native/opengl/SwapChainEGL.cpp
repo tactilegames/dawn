@@ -255,6 +255,7 @@ ResultOrError<SwapChainTextureInfo> SwapChainEGL::GetCurrentTextureImpl() {
     Ref<TextureBase> texture;
     Ref<TextureViewBase> view;
 
+    bool drawIntoWindow = false;
     if (mDirect) {
         Device* device = ToBackend(GetDevice());
         const EGLFunctions& egl = device->GetEGL(false);
@@ -269,12 +270,12 @@ ResultOrError<SwapChainTextureInfo> SwapChainEGL::GetCurrentTextureImpl() {
                                            &surfaceHeight),
                           "getting surface height"));
         // A window not yet resized to the configuration takes this frame through a scaling blit.
-        mFrameInWindow = static_cast<uint32_t>(surfaceWidth) == GetWidth() &&
+        drawIntoWindow = static_cast<uint32_t>(surfaceWidth) == GetWidth() &&
                          static_cast<uint32_t>(surfaceHeight) == GetHeight();
     }
 
-    if (mFrameInWindow) {
-        ReleaseFallbackStorage();
+    if (drawIntoWindow) {
+        DAWN_TRY(RetireFallbackStorage());
         Device* device = ToBackend(GetDevice());
         // The backing texture outlives the frame: only render passes that cannot draw into the
         // window, and copies that read the frame, touch it.
@@ -301,6 +302,7 @@ ResultOrError<SwapChainTextureInfo> SwapChainEGL::GetCurrentTextureImpl() {
         frame->SetDefaultFramebufferAlias(&mAlias);
         texture = std::move(frame);
         device->GetContext()->SetFrameSurface(mEGLSurface);
+        mFrameInWindow = true;
     } else {
         // Keep the storage, but give each frame its own texture lifetime and clear state.
         Ref<Texture>& storage = mStorage[mNextStorage];
@@ -326,6 +328,10 @@ ResultOrError<SwapChainTextureInfo> SwapChainEGL::GetCurrentTextureImpl() {
 
 MaybeError SwapChainEGL::PrepareForRecycling() {
     auto deviceGuard = GetDevice()->GetGuard();
+    return RetireFallbackStorage();
+}
+
+MaybeError SwapChainEGL::RetireFallbackStorage() {
     if (mStorage[0] == nullptr && mStorage[1] == nullptr) {
         return {};
     }
@@ -358,10 +364,6 @@ void SwapChainEGL::ReleaseFrameTextures() {
     }
     mTextureView = nullptr;
 
-    ReleaseFallbackStorage();
-}
-
-void SwapChainEGL::ReleaseFallbackStorage() {
     for (Ref<Texture>& storage : mStorage) {
         if (storage != nullptr) {
             storage->APIDestroy();
