@@ -31,6 +31,7 @@
 #include <memory>
 #include <thread>
 
+#include "dawn/native/DawnNative.h"
 #include "src/dawn/tests/DawnTest.h"
 #include "src/dawn/utils/WGPUHelpers.h"
 
@@ -94,6 +95,10 @@ TEST_P(SwapChainEGLTests, RecycledFramesStartCleared) {
     config.width = kSize;
     config.height = kSize;
     surface.Configure(&config);
+    const auto textureBytes = [&] {
+        return native::ComputeEstimatedMemoryUsageInfo(device.Get()).texturesUsage;
+    };
+    const auto baseline = textureBytes();
 
     // Fill both slots, then cycle back to each without storing any color.
     enum class Frame { Red, Green, Untouched, Discarded };
@@ -124,7 +129,22 @@ TEST_P(SwapChainEGLTests, RecycledFramesStartCleared) {
                                                       : utils::RGBA8(0, 0, 0, 255);
         ASSERT_NO_FATAL_FAILURE(CheckFrame(reader.get(), expected));
     }
+    EXPECT_EQ(textureBytes(), baseline + 2 * kSize * kSize * 4);
     surface.Unconfigure();
+    EXPECT_EQ(textureBytes(), baseline);
+
+    // Keep references to both presented and unpresented frames across unconfigure.
+    surface.Configure(&config);
+    wgpu::SurfaceTexture first;
+    surface.GetCurrentTexture(&first);
+    ASSERT_EQ(first.status, wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal);
+    ASSERT_EQ(surface.Present(), wgpu::Status::Success);
+    ASSERT_NO_FATAL_FAILURE(CheckFrame(reader.get(), utils::RGBA8(0, 0, 0, 255)));
+    wgpu::SurfaceTexture next;
+    surface.GetCurrentTexture(&next);
+    ASSERT_EQ(next.status, wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal);
+    surface.Unconfigure();
+    EXPECT_EQ(textureBytes(), baseline);
 }
 
 DAWN_INSTANTIATE_TEST(SwapChainEGLTests, OpenGLESBackend(), OpenGLESBackend({"gl_defer"}));

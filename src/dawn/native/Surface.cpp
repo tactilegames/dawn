@@ -549,6 +549,10 @@ MaybeError Surface::Unconfigure() {
         }
         mRecycledSwapChain = mSwapChain;
         mSwapChain = nullptr;
+        // A failed Configure may already have detached the previous swapchain.
+        if (mRecycledSwapChain->IsAttached()) {
+            DAWN_TRY(mRecycledSwapChain->PrepareForRecycling());
+        }
     }
 
     return {};

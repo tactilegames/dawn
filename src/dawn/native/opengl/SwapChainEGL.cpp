@@ -324,6 +324,17 @@ ResultOrError<SwapChainTextureInfo> SwapChainEGL::GetCurrentTextureImpl() {
     return info;
 }
 
+MaybeError SwapChainEGL::PrepareForRecycling() {
+    auto deviceGuard = GetDevice()->GetGuard();
+    if (mStorage[0] == nullptr && mStorage[1] == nullptr) {
+        return {};
+    }
+    DAWN_ASSERT(!mFrameInWindow);
+    ReleaseFrameTextures();
+    // An idle surface may never submit again. Run deferred deletions while the device is live.
+    return ToBackend(GetDevice())->FlushPendingGLCommands();
+}
+
 void SwapChainEGL::DetachFromSurfaceImpl() {
     if (mFrameInWindow) {
         IgnoreErrors(EndFrameInWindow(ToBackend(GetDevice())->GetGL()));
@@ -337,7 +348,10 @@ void SwapChainEGL::DetachFromSurfaceImpl() {
     }
 
     DeleteBlitFramebuffer();
+    ReleaseFrameTextures();
+}
 
+void SwapChainEGL::ReleaseFrameTextures() {
     if (mTexture != nullptr) {
         mTexture->APIDestroy();
         mTexture = nullptr;

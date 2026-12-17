@@ -64,6 +64,10 @@ class SwapChainBase : public ApiObjectBase {
     // calling detach to make a seamless transition from the previous swapchain.
     void DetachFromSurface();
 
+    // Drop frame resources that a later configuration cannot reuse. The swapchain stays
+    // attached so its window-system resources can be handed to the next swapchain.
+    virtual MaybeError PrepareForRecycling() { return {}; }
+
     void SetIsAttached();
 
     ObjectType GetType() const override;
