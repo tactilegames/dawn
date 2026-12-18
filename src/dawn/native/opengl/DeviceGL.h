@@ -248,7 +248,8 @@ class Device final : public DeviceBase {
 
     // Render passes reuse their framebuffer objects instead of creating and deleting one per pass:
     // some drivers (PowerVR) block in glDeleteFramebuffers until the GPU has finished with it.
-    // Only called from GL work, which runs in order on the device's context.
+    // GL operations run under ScopedMakeCurrent, and the cache itself is mutex-protected so
+    // Device::DestroyImpl can clear it safely alongside late Texture/TextureView destructors.
     struct RenderPassFramebufferKey {
         std::array<FramebufferAttachment, kMaxColorAttachments + 1> attachments = {};
         uint8_t attachmentCount = 0;
@@ -273,7 +274,7 @@ class Device final : public DeviceBase {
     // Deletes the cached framebuffers that `handle` is attached to, before `handle` is deleted
     // and its name can be reused.
     void ForgetFramebuffersUsing(const OpenGLFunctions& gl, GLuint handle, bool renderbuffer);
-    // Deletes one cached framebuffer, when its first use failed to set it up.
+    // Deletes one cached framebuffer after failed setup or attachment invalidation.
     void ForgetRenderPassFramebuffer(const OpenGLFunctions& gl, GLuint framebuffer);
 
   private:
@@ -339,8 +340,12 @@ class Device final : public DeviceBase {
     };
     // Bounded: a pass whose key is new evicts the least recently used one once this is full.
     static constexpr size_t kMaxCachedFramebuffers = 64;
-    std::vector<CachedFramebuffer> mRenderPassFramebuffers;
-    uint64_t mRenderPassFramebufferUses = 0;
+    struct RenderPassFramebufferCache {
+        std::vector<CachedFramebuffer> entries;
+        uint64_t uses = 0;
+        bool destroyed = false;
+    };
+    MutexProtected<RenderPassFramebufferCache> mRenderPassFramebufferCache;
 
     GLFormatTable mFormatTable;
     std::unique_ptr<ContextEGL> mContext;

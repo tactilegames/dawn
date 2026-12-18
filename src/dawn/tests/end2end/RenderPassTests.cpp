@@ -545,6 +545,98 @@ DAWN_INSTANTIATE_TEST(
     VulkanBackend({}, {"vulkan_use_create_render_pass_2", "vulkan_use_dynamic_rendering"}),
     WebGPUBackend());
 
+// The OpenGL backend caches render-pass framebuffers per device. These tests drive that cache
+// through ordinary render-target lifetimes: reuse, invalidation when the last reference to a
+// target goes, and device teardown while entries are still cached.
+class RenderTargetLifetimeTest : public DawnTest {
+  protected:
+    wgpu::Texture CreateTarget(const wgpu::Device& targetDevice, uint32_t size) {
+        wgpu::TextureDescriptor desc;
+        desc.format = wgpu::TextureFormat::RGBA8Unorm;
+        desc.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::CopySrc;
+        desc.size = {size, size, 1};
+        return targetDevice.CreateTexture(&desc);
+    }
+
+    void Clear(const wgpu::Device& targetDevice,
+               const wgpu::TextureView& view,
+               const wgpu::Color& color) {
+        wgpu::CommandEncoder encoder = targetDevice.CreateCommandEncoder();
+        utils::ComboRenderPassDescriptor renderPass({view});
+        renderPass.cColorAttachments[0].clearValue = color;
+        renderPass.cColorAttachments[0].loadOp = wgpu::LoadOp::Clear;
+        renderPass.cColorAttachments[0].storeOp = wgpu::StoreOp::Store;
+        encoder.BeginRenderPass(&renderPass).End();
+        wgpu::CommandBuffer commands = encoder.Finish();
+        targetDevice.GetQueue().Submit(1, &commands);
+    }
+};
+
+// A view keeps rendering into its texture after the texture's own handle is released, and the
+// view's final release invalidates the framebuffer cached for it, so a new target that may reuse
+// the GL name renders correctly.
+TEST_P(RenderTargetLifetimeTest, ReuseThroughViewThenReleaseLastReference) {
+    wgpu::Texture first = CreateTarget(device, 4);
+    wgpu::TextureView firstView = first.CreateView();
+    Clear(device, firstView, {1.0f, 0.0f, 0.0f, 1.0f});
+    Clear(device, firstView, {0.0f, 0.0f, 1.0f, 1.0f});
+    EXPECT_PIXEL_RGBA8_EQ(utils::RGBA8::kBlue, first, 0, 0);
+    EXPECT_PIXEL_RGBA8_EQ(utils::RGBA8::kBlue, first, 3, 3);
+
+    first = nullptr;
+    Clear(device, firstView, {0.0f, 1.0f, 0.0f, 1.0f});
+    firstView = nullptr;
+
+    wgpu::Texture second = CreateTarget(device, 8);
+    Clear(device, second.CreateView(), {1.0f, 0.0f, 0.0f, 1.0f});
+    EXPECT_PIXEL_RGBA8_EQ(utils::RGBA8::kRed, second, 0, 0);
+    EXPECT_PIXEL_RGBA8_EQ(utils::RGBA8::kRed, second, 7, 7);
+}
+
+// Destroying a device with render targets still cached, then releasing those targets afterwards,
+// leaves other devices rendering normally.
+TEST_P(RenderTargetLifetimeTest, DestroyDeviceWithCachedRenderTargets) {
+    DAWN_TEST_UNSUPPORTED_IF(UsesWire());
+
+    constexpr uint32_t kTargetCount = 8;
+    wgpu::Device otherDevice = CreateDevice();
+    std::vector<wgpu::Texture> targets;
+    std::vector<wgpu::TextureView> views;
+    for (uint32_t i = 0; i < kTargetCount; ++i) {
+        targets.push_back(CreateTarget(otherDevice, 4));
+        views.push_back(targets.back().CreateView());
+        Clear(otherDevice, views.back(), {0.25f, 0.5f, 0.75f, 1.0f});
+    }
+    wgpu::Future done = otherDevice.GetQueue().OnSubmittedWorkDone(
+        wgpu::CallbackMode::WaitAnyOnly, [](wgpu::QueueWorkDoneStatus status, wgpu::StringView) {
+            ASSERT_EQ(status, wgpu::QueueWorkDoneStatus::Success);
+        });
+    ASSERT_EQ(GetInstance().WaitAny(done, UINT64_MAX), wgpu::WaitStatus::Success);
+
+    // Half the targets are kept alive only by their views when the device is destroyed.
+    for (uint32_t i = 0; i < kTargetCount; i += 2) {
+        targets[i] = nullptr;
+    }
+    otherDevice.Destroy();
+    targets.clear();
+    views.clear();
+    otherDevice = nullptr;
+
+    wgpu::Texture target = CreateTarget(device, 4);
+    Clear(device, target.CreateView(), {0.0f, 1.0f, 0.0f, 1.0f});
+    EXPECT_PIXEL_RGBA8_EQ(utils::RGBA8::kGreen, target, 0, 0);
+}
+
+DAWN_INSTANTIATE_TEST(RenderTargetLifetimeTest,
+                      D3D11Backend(),
+                      D3D12Backend(),
+                      MetalBackend(),
+                      OpenGLBackend(),
+                      OpenGLBackend({"gl_defer"}),
+                      OpenGLESBackend(),
+                      OpenGLESBackend({"gl_defer"}),
+                      VulkanBackend());
+
 class RenderPassRenderAreaTest : public RenderPassTest {
   protected:
     void SetUp() override {
