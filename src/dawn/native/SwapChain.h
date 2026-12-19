@@ -90,6 +90,10 @@ class SwapChainBase : public ApiObjectBase {
   protected:
     ~SwapChainBase() override;
 
+    // The backend destroyed the current texture outside Present(), for example while a
+    // configuration retired its frame resources. The next GetCurrentTexture() acquires a new one.
+    void ForgetDestroyedCurrentTexture();
+
   private:
     // Detaches the swapchain from its surface if it is still attached, which is the case when the
     // device is destroyed while the surface is still configured with it.

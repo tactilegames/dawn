@@ -111,6 +111,13 @@ void SwapChainBase::DetachFromSurface() {
     }
 }
 
+void SwapChainBase::ForgetDestroyedCurrentTexture() {
+    if (mCurrentTextureInfo.texture != nullptr) {
+        DAWN_CHECK(mCurrentTextureInfo.texture->IsDestroyed());
+        mCurrentTextureInfo.texture = nullptr;
+    }
+}
+
 void SwapChainBase::SetIsAttached() {
     DAWN_ASSERT(!mAttached);
     mAttached = true;

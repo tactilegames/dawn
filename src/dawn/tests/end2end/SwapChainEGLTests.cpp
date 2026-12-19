@@ -71,6 +71,67 @@ class SwapChainEGLTests : public DawnTest {
             }
         }
     }
+
+    // An EGL window surface whose presented frames CheckFrame() reads back.
+    struct Window {
+        std::unique_ptr<AImageReader, decltype(&AImageReader_delete)> reader{nullptr,
+                                                                             AImageReader_delete};
+        wgpu::Surface surface;
+    };
+
+    void CreateWindow(Window* result) {
+        AImageReader* rawReader = nullptr;
+        ASSERT_EQ(AImageReader_new(kSize, kSize, AIMAGE_FORMAT_RGBA_8888, 2, &rawReader),
+                  AMEDIA_OK);
+        result->reader.reset(rawReader);
+        ANativeWindow* window = nullptr;
+        ASSERT_EQ(AImageReader_getWindow(rawReader, &window), AMEDIA_OK);
+        wgpu::SurfaceSourceAndroidNativeWindow source;
+        source.window = window;
+        wgpu::SurfaceDescriptor desc;
+        desc.nextInChain = &source;
+        result->surface = GetInstance().CreateSurface(&desc);
+    }
+
+    // TextureBinding keeps frames on the fallback path even with direct rendering enabled.
+    wgpu::SurfaceConfiguration FallbackConfig(const wgpu::Device& target, uint32_t size = kSize) {
+        wgpu::SurfaceConfiguration config;
+        config.device = target;
+        config.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding;
+        config.format = wgpu::TextureFormat::RGBA8Unorm;
+        config.alphaMode = wgpu::CompositeAlphaMode::Opaque;
+        config.width = size;
+        config.height = size;
+        return config;
+    }
+
+    wgpu::CommandBuffer ClearFrame(const wgpu::Device& target,
+                                   const wgpu::Texture& frame,
+                                   wgpu::Color color) {
+        utils::ComboRenderPassDescriptor pass({frame.CreateView()});
+        pass.cColorAttachments[0].loadOp = wgpu::LoadOp::Clear;
+        pass.cColorAttachments[0].clearValue = color;
+        wgpu::CommandEncoder encoder = target.CreateCommandEncoder();
+        encoder.BeginRenderPass(&pass).End();
+        return encoder.Finish();
+    }
+
+    void PresentColor(const wgpu::Device& target,
+                      Window* window,
+                      wgpu::Color color,
+                      utils::RGBA8 expected) {
+        wgpu::SurfaceTexture frame;
+        window->surface.GetCurrentTexture(&frame);
+        ASSERT_EQ(frame.status, wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal);
+        wgpu::CommandBuffer commands = ClearFrame(target, frame.texture, color);
+        target.GetQueue().Submit(1, &commands);
+        ASSERT_EQ(window->surface.Present(), wgpu::Status::Success);
+        ASSERT_NO_FATAL_FAILURE(CheckFrame(window->reader.get(), expected));
+    }
+
+    uint64_t TextureBytes() {
+        return native::ComputeEstimatedMemoryUsageInfo(device.Get()).texturesUsage;
+    }
 };
 
 TEST_P(SwapChainEGLTests, RecycledFramesStartCleared) {
@@ -147,7 +208,84 @@ TEST_P(SwapChainEGLTests, RecycledFramesStartCleared) {
     EXPECT_EQ(textureBytes(), baseline);
 }
 
+// A reconfiguration retires the previous fallback frames without waiting for another frame, and
+// an acquired frame does not survive it.
+TEST_P(SwapChainEGLTests, ReconfigureRetiresFallbackFramesWhileIdle) {
+    DAWN_TEST_UNSUPPORTED_IF(UsesWire());
+    Window window;
+    ASSERT_NO_FATAL_FAILURE(CreateWindow(&window));
+    wgpu::SurfaceConfiguration config = FallbackConfig(device);
+    window.surface.Configure(&config);
+    const uint64_t baseline = TextureBytes();
+    ASSERT_NO_FATAL_FAILURE(PresentColor(device, &window, {1, 0, 0, 1}, utils::RGBA8::kRed));
+    ASSERT_NO_FATAL_FAILURE(PresentColor(device, &window, {0, 1, 0, 1}, utils::RGBA8::kGreen));
+
+    wgpu::SurfaceTexture held;
+    window.surface.GetCurrentTexture(&held);
+    ASSERT_EQ(held.status, wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal);
+    wgpu::SurfaceConfiguration smaller = FallbackConfig(device, kSize / 2);
+    window.surface.Configure(&smaller);
+    EXPECT_EQ(TextureBytes(), baseline);
+
+    wgpu::CommandBuffer stale = ClearFrame(device, held.texture, {1, 1, 0, 1});
+    ASSERT_DEVICE_ERROR(queue.Submit(1, &stale));
+    wgpu::SurfaceTexture next;
+    window.surface.GetCurrentTexture(&next);
+    ASSERT_EQ(next.status, wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal);
+    EXPECT_NE(next.texture.Get(), held.texture.Get());
+    EXPECT_EQ(next.texture.GetWidth(), kSize / 2u);
+    wgpu::CommandBuffer commands = ClearFrame(device, next.texture, {0, 0, 1, 1});
+    queue.Submit(1, &commands);
+    ASSERT_EQ(window.surface.Present(), wgpu::Status::Success);
+    ASSERT_NO_FATAL_FAILURE(CheckFrame(window.reader.get(), utils::RGBA8::kBlue));
+    EXPECT_EQ(TextureBytes(), baseline + (kSize / 2) * (kSize / 2) * 4);
+    window.surface.Unconfigure();
+    EXPECT_EQ(TextureBytes(), baseline);
+}
+
 DAWN_INSTANTIATE_TEST(SwapChainEGLTests, OpenGLESBackend(), OpenGLESBackend({"gl_defer"}));
+
+#if defined(DAWN_ENABLE_ERROR_INJECTION)
+
+// Deferred GL work, including the nonzero clear of new fallback storage, runs when a
+// reconfiguration retires that storage.
+class SwapChainEGLDeferredFailureTests : public SwapChainEGLTests {};
+
+// A backend error while a same-device reconfiguration retires an acquired, unpresented frame
+// is reported to that device, and the surface can then be configured on another device.
+TEST_P(SwapChainEGLDeferredFailureTests, FailedReconfigureLeavesSurfaceRecoverable) {
+    DAWN_TEST_UNSUPPORTED_IF(UsesWire());
+    Window window;
+    ASSERT_NO_FATAL_FAILURE(CreateWindow(&window));
+    wgpu::SurfaceConfiguration config = FallbackConfig(device);
+    window.surface.Configure(&config);
+    wgpu::SurfaceTexture held;
+    window.surface.GetCurrentTexture(&held);
+    ASSERT_EQ(held.status, wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal);
+
+    native::EnableErrorInjector();
+    native::InjectErrorAt(0u);
+    EXPECT_DEVICE_LOSS_ON(device, window.surface.Configure(&config));
+    EXPECT_GE(native::AcquireErrorInjectorCallCount(), 1u);
+    native::DisableErrorInjector();
+
+    wgpu::SurfaceTexture afterFailure;
+    window.surface.GetCurrentTexture(&afterFailure);
+    EXPECT_NE(afterFailure.texture.Get(), held.texture.Get());
+    window.surface.Present();
+
+    wgpu::Device other = CreateDevice();
+    wgpu::SurfaceConfiguration replacement = FallbackConfig(other);
+    window.surface.Configure(&replacement);
+    ASSERT_NO_FATAL_FAILURE(PresentColor(other, &window, {0, 1, 0, 1}, utils::RGBA8::kGreen));
+    window.surface.Unconfigure();
+}
+
+DAWN_INSTANTIATE_TEST(SwapChainEGLDeferredFailureTests,
+                      OpenGLESBackend({"gl_defer",
+                                       "nonzero_clear_resources_on_creation_for_testing"}));
+
+#endif  // defined(DAWN_ENABLE_ERROR_INJECTION)
 
 }  // anonymous namespace
 }  // namespace dawn

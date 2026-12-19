@@ -363,6 +363,8 @@ void SwapChainEGL::ReleaseFrameTextures() {
         mTexture = nullptr;
     }
     mTextureView = nullptr;
+    // A failed Configure keeps this swapchain attached: never hand the destroyed frame out again.
+    ForgetDestroyedCurrentTexture();
 
     for (Ref<Texture>& storage : mStorage) {
         if (storage != nullptr) {
