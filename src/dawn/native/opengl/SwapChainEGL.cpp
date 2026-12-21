@@ -152,16 +152,18 @@ void SwapChainEGL::DeleteBackingTexture() {
     if (texture == 0 && framebuffer == 0) {
         return;
     }
-    IgnoreErrors(ToBackend(GetDevice())
-                     ->EnqueueGL([texture, framebuffer](const OpenGLFunctions& gl) -> MaybeError {
-                         if (texture != 0) {
-                             DAWN_GL_TRY_IGNORE_ERRORS(gl, DeleteTextures(1, &texture));
-                         }
-                         if (framebuffer != 0) {
-                             DAWN_GL_TRY_IGNORE_ERRORS(gl, DeleteFramebuffers(1, &framebuffer));
-                         }
-                         return {};
-                     }));
+    Device* device = ToBackend(GetDevice());
+    IgnoreErrors(
+        device->EnqueueGL([device, texture, framebuffer](const OpenGLFunctions& gl) -> MaybeError {
+            if (texture != 0) {
+                device->ForgetFramebuffersUsing(gl, texture, /*renderbuffer=*/false);
+                DAWN_GL_TRY_IGNORE_ERRORS(gl, DeleteTextures(1, &texture));
+            }
+            if (framebuffer != 0) {
+                DAWN_GL_TRY_IGNORE_ERRORS(gl, DeleteFramebuffers(1, &framebuffer));
+            }
+            return {};
+        }));
 }
 
 MaybeError SwapChainEGL::EndFrameInWindow(const OpenGLFunctions& gl) {

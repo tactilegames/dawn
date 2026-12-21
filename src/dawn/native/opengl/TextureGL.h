@@ -30,6 +30,7 @@
 
 #include "partition_alloc/pointers/raw_ptr.h"
 #include "src/dawn/native/Texture.h"
+#include "src/dawn/native/opengl/UtilsGL.h"
 #include "src/dawn/native/opengl/opengl_platform.h"
 
 namespace dawn::native::opengl {
@@ -90,6 +91,9 @@ class Texture final : public TextureBase {
     GLuint GetRenderbufferHandle() const;
     GLenum GetGLTarget() const;
     const GLFormat& GetGLFormat() const;
+    // Whether render passes may keep a framebuffer attached to this texture between passes: only
+    // when Dawn alone creates and deletes its GL object (not EGLImage or shared texture memory).
+    bool CanCacheFramebuffers() const;
 
     MaybeError EnsureSubresourceContentInitialized(const OpenGLFunctions& gl,
                                                    const SubresourceRange& range);
@@ -136,6 +140,10 @@ class TextureView final : public TextureViewBase {
                                  GLenum attachment,
                                  GLuint layer = 0,
                                  std::optional<uint32_t> passSampleCount = std::nullopt);
+    FramebufferAttachment GetFramebufferAttachment(
+        GLenum attachment,
+        GLuint layer = 0,
+        std::optional<uint32_t> passSampleCount = std::nullopt) const;
 
   private:
     TextureView(TextureBase* texture, const UnpackedPtr<TextureViewDescriptor>& descriptor);
