@@ -117,6 +117,9 @@ class Texture final : public TextureBase {
     ~Texture() override;
 
     void DestroyImpl(DestroyReason reason) override;
+    // Handle for deferred destruction, which may run after an earlier deferred error dropped
+    // creation (leaving the handle 0).
+    GLuint GetCreatedTextureHandle() const { return mTextureHandle; }
     MaybeError ClearTexture(const OpenGLFunctions& gl,
                             const SubresourceRange& range,
                             TextureBase::ClearValue clearValue);

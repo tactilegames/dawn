@@ -368,9 +368,11 @@ void Texture::DestroyImpl(DestroyReason reason) {
         } else {
             IgnoreErrors(ToBackend(GetDevice())
                              ->EnqueueDestroyGL(
-                                 this, &Texture::GetTextureHandle, reason,
+                                 this, &Texture::GetCreatedTextureHandle, reason,
                                  [](const OpenGLFunctions& gl, GLuint handle) -> MaybeError {
-                                     DAWN_GL_TRY_IGNORE_ERRORS(gl, DeleteTextures(1, &handle));
+                                     if (handle != 0) {
+                                         DAWN_GL_TRY_IGNORE_ERRORS(gl, DeleteTextures(1, &handle));
+                                     }
                                      return {};
                                  }));
         }

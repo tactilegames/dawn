@@ -336,9 +336,18 @@ MaybeError SwapChainEGL::RetireFallbackStorage() {
         return {};
     }
     DAWN_ASSERT(!mFrameInWindow);
+    Device* device = ToBackend(GetDevice());
+    // Drain unrelated pending GL work before enqueuing our texture deletions so an earlier
+    // deferred error cannot discard them.
+    MaybeError prior = device->FlushPendingGLCommands();
     ReleaseFrameTextures();
     // An idle surface may never submit again. Run deferred deletions while the device is live.
-    return ToBackend(GetDevice())->FlushPendingGLCommands();
+    MaybeError retired = device->FlushPendingGLCommands();
+    if (prior.IsError()) {
+        IgnoreErrors(std::move(retired));
+        return prior;
+    }
+    return retired;
 }
 
 void SwapChainEGL::DetachFromSurfaceImpl() {
