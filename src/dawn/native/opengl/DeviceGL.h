@@ -120,10 +120,11 @@ class Device final : public DeviceBase {
                                 Data (T::*GetData)() const,
                                 DestroyReason reason,
                                 Fn work) {
+        MaybeError err;
         if (reason == DestroyReason::CppDestructor) {
             // “self” is being destroyed; capture data since we cannot access "self" after this
             // call.
-            return EnqueueGL(
+            err = EnqueueGL(
                 [data = (self->*GetData)(), work](const OpenGLFunctions& gl) -> MaybeError {
                     return work(gl, data);
                 });
@@ -131,11 +132,21 @@ class Device final : public DeviceBase {
             // “self” is not being destroyed; capture a reference to “self” to ensure that the data
             // passed to "work" contains all the modifications that may be done by other work
             // enqueued prior.
-            return EnqueueGL(
+            err = EnqueueGL(
                 [self = Ref<T>(self), work, GetData](const OpenGLFunctions& gl) -> MaybeError {
                     return work(gl, (self.Get()->*GetData)());
                 });
         }
+        if (err.IsError()) {
+            std::unique_ptr<InternalError> error = err.AcquireError();
+            // Callers pass EnqueueDestroyGL() to IgnoreErrors(), which asserts on OutOfMemory
+            // (for example persistent EGL_BAD_ALLOC during lost-device teardown).
+            if (error->GetType() == InternalErrorType::OutOfMemory) {
+                return DAWN_DEVICE_LOST_ERROR(error->GetMessage());
+            }
+            return std::move(error);
+        }
+        return {};
     }
 
     template <typename Fn>

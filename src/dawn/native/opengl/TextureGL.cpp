@@ -274,7 +274,7 @@ ResultOrError<Ref<Texture>> Texture::Create(Device* device,
     if (texture->IsRenderbuffer()) {
         std::shared_ptr<CreateGuard> guard(new CreateGuard{texture, false});
         DAWN_TRY(device->EnqueueGL([texture, device, guard](const OpenGLFunctions& gl) -> MaybeError {
-            if (texture->IsDestroyed()) {
+            if (texture->mAbandoned) {
                 guard->done = true;
                 return {};
             }
@@ -310,7 +310,7 @@ ResultOrError<Ref<Texture>> Texture::Create(Device* device,
         bool clear = device->IsToggleEnabled(Toggle::NonzeroClearResourcesOnCreationForTesting);
         std::shared_ptr<CreateGuard> guard(new CreateGuard{texture, false});
         DAWN_TRY(device->EnqueueGL([texture, clear, guard](const OpenGLFunctions& gl) -> MaybeError {
-            if (texture->IsDestroyed()) {
+            if (texture->mAbandoned) {
                 guard->done = true;
                 return {};
             }
@@ -536,6 +536,7 @@ GLuint Texture::GetCreatedTextureHandle() const {
 
 GLuint Texture::TakeOwnedTextureHandle() {
     DAWN_ASSERT(mStorage == nullptr && !IsRenderbuffer());
+    mAbandoned = true;
     if (mOwnsHandle != OwnsHandle::Yes) {
         return 0;
     }
@@ -957,11 +958,17 @@ void TextureView::DestroyImpl(DestroyReason reason) {
 }
 
 GLuint TextureView::GetTextureHandle() const {
+    if (mOwnsHandle == OwnsHandle::No) {
+        return ToBackend(GetTexture())->GetTextureHandle();
+    }
     DAWN_ASSERT(mTextureHandle != 0);
     return mTextureHandle;
 }
 
 GLuint TextureView::GetRenderbufferHandle() const {
+    if (mOwnsHandle == OwnsHandle::No) {
+        return ToBackend(GetTexture())->GetRenderbufferHandle();
+    }
     DAWN_ASSERT(mRenderbufferHandle != 0);
     return mRenderbufferHandle;
 }

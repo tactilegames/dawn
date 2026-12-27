@@ -30,6 +30,7 @@
 #include <chrono>
 #include <memory>
 #include <thread>
+#include <vector>
 
 #include "dawn/native/DawnNative.h"
 #include "src/dawn/tests/DawnTest.h"
