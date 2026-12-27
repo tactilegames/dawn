@@ -95,6 +95,11 @@ class Texture final : public TextureBase {
     uint64_t ComputeEstimatedByteSize() const override;
 
     GLuint GetTextureHandle() const;
+    // Handle without asserting creation succeeded: follows `mStorage` on aliases and returns 0
+    // when an earlier deferred error dropped creation.
+    GLuint GetCreatedTextureHandle() const;
+    bool IsCreationDropped() const;
+    void MarkCreationDropped();
     GLuint GetRenderbufferHandle() const;
     GLenum GetGLTarget() const;
     const GLFormat& GetGLFormat() const;
@@ -117,15 +122,16 @@ class Texture final : public TextureBase {
     ~Texture() override;
 
     void DestroyImpl(DestroyReason reason) override;
-    // Handle for deferred destruction, which may run after an earlier deferred error dropped
-    // creation (leaving the handle 0).
-    GLuint GetCreatedTextureHandle() const { return mTextureHandle; }
+    // Renderbuffer handle for deferred destruction, which may run after an earlier deferred error
+    // dropped creation (leaving the handle 0).
+    GLuint GetCreatedRenderbufferHandle() const { return mRenderbufferHandle; }
     MaybeError ClearTexture(const OpenGLFunctions& gl,
                             const SubresourceRange& range,
                             TextureBase::ClearValue clearValue);
 
     GLuint mTextureHandle;
     GLuint mRenderbufferHandle;
+    bool mCreationDropped = false;
     OwnsHandle mOwnsHandle = OwnsHandle::No;
     GLenum mTarget;
     Ref<Texture> mStorage;

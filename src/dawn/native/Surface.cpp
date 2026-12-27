@@ -605,15 +605,15 @@ MaybeError Surface::GetCurrentTexture(SurfaceTexture* surfaceTexture) const {
     DAWN_INVALID_IF(IsError(), "%s is invalid.", this);
     DAWN_INVALID_IF(!mSwapChain.Get(), "%s is not configured.", this);
 
-    if (GetCurrentDevice()->IsLost()) {
+    Ref<DeviceBase> owner = mSwapChain->GetDevice();
+    if (owner->IsLost()) {
         TextureDescriptor textureDesc = GetSwapChainBaseTextureDescriptor(mSwapChain.Get());
         surfaceTexture->status = wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal;
-        surfaceTexture->texture =
-            ReturnToAPI(TextureBase::MakeError(GetCurrentDevice(), &textureDesc));
+        surfaceTexture->texture = ReturnToAPI(TextureBase::MakeError(owner.Get(), &textureDesc));
         return {};
     }
 
-    auto deviceGuard = GetCurrentDevice()->GetGuard();
+    auto deviceGuard = owner->GetGuard();
     DAWN_TRY_ASSIGN(*surfaceTexture, mSwapChain->GetCurrentTexture());
 
     return {};
@@ -652,6 +652,8 @@ void Surface::APIGetCurrentTexture(SurfaceTexture* surfaceTexture) const {
 
     if (!GetCurrentDevice()) {
         [[maybe_unused]] bool error = mInstance->ConsumedError(std::move(maybeError));
+    } else if (!IsError() && mSwapChain.Get() != nullptr) {
+        [[maybe_unused]] bool error = mSwapChain->GetDevice()->ConsumedError(std::move(maybeError));
     } else {
         [[maybe_unused]] bool error = GetCurrentDevice()->ConsumedError(std::move(maybeError));
     }
@@ -666,13 +668,19 @@ wgpu::Status Surface::APIPresent() {
         return wgpu::Status::Error;
     }
 
-    [[maybe_unused]] bool error = GetCurrentDevice()->ConsumedError([&]() -> MaybeError {
-        DAWN_INVALID_IF(IsError(), "%s is invalid.", this);
-        DAWN_INVALID_IF(!mSwapChain.Get(), "%s is not successfully configured.", this);
-        {
-            auto deviceGuard = GetCurrentDevice()->GetGuard();
-            DAWN_TRY(mSwapChain->Present());
-        }
+    if (IsError() || !mSwapChain.Get()) {
+        [[maybe_unused]] bool error = GetCurrentDevice()->ConsumedError([&]() -> MaybeError {
+            DAWN_INVALID_IF(IsError(), "%s is invalid.", this);
+            DAWN_INVALID_IF(!mSwapChain.Get(), "%s is not successfully configured.", this);
+            return {};
+        }());
+        return wgpu::Status::Success;
+    }
+
+    Ref<DeviceBase> owner = mSwapChain->GetDevice();
+    [[maybe_unused]] bool error = owner->ConsumedError([&]() -> MaybeError {
+        auto deviceGuard = owner->GetGuard();
+        DAWN_TRY(mSwapChain->Present());
         return {};
     }());
     return wgpu::Status::Success;

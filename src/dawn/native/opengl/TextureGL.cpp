@@ -293,7 +293,17 @@ ResultOrError<Ref<Texture>> Texture::Create(Device* device,
         }));
     } else {
         bool clear = device->IsToggleEnabled(Toggle::NonzeroClearResourcesOnCreationForTesting);
-        DAWN_TRY(device->EnqueueGL([texture, clear](const OpenGLFunctions& gl) -> MaybeError {
+        struct CreateGuard {
+            Ref<Texture> tex;
+            bool done = false;
+            ~CreateGuard() {
+                if (!done && tex != nullptr) {
+                    tex->MarkCreationDropped();
+                }
+            }
+        };
+        auto guard = std::make_shared<CreateGuard>(CreateGuard{texture, false});
+        DAWN_TRY(device->EnqueueGL([texture, clear, guard](const OpenGLFunctions& gl) -> MaybeError {
             DAWN_GL_TRY(gl, GenTextures(1, &texture->mTextureHandle));
 
             GLenum target = texture->GetGLTarget();
@@ -312,6 +322,7 @@ ResultOrError<Ref<Texture>> Texture::Create(Device* device,
                 DAWN_TRY(texture->ClearTexture(gl, texture->GetAllSubresources(),
                                                TextureBase::ClearValue::NonZero));
             }
+            guard->done = true;
             return {};
         }));
     }
@@ -360,9 +371,11 @@ void Texture::DestroyImpl(DestroyReason reason) {
         if (IsRenderbuffer()) {
             IgnoreErrors(ToBackend(GetDevice())
                              ->EnqueueDestroyGL(
-                                 this, &Texture::GetRenderbufferHandle, reason,
+                                 this, &Texture::GetCreatedRenderbufferHandle, reason,
                                  [](const OpenGLFunctions& gl, GLuint handle) -> MaybeError {
-                                     DAWN_GL_TRY_IGNORE_ERRORS(gl, DeleteRenderbuffers(1, &handle));
+                                     if (handle != 0) {
+                                         DAWN_GL_TRY_IGNORE_ERRORS(gl, DeleteRenderbuffers(1, &handle));
+                                     }
                                      return {};
                                  }));
         } else {
@@ -490,6 +503,24 @@ GLuint Texture::GetTextureHandle() const {
     }
     DAWN_ASSERT(mTextureHandle != 0 && !IsRenderbuffer());
     return mTextureHandle;
+}
+
+GLuint Texture::GetCreatedTextureHandle() const {
+    if (mStorage != nullptr) {
+        return mStorage->GetCreatedTextureHandle();
+    }
+    return mTextureHandle;
+}
+
+bool Texture::IsCreationDropped() const {
+    if (mStorage != nullptr) {
+        return mStorage->IsCreationDropped();
+    }
+    return mCreationDropped;
+}
+
+void Texture::MarkCreationDropped() {
+    mCreationDropped = true;
 }
 
 // static

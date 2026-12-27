@@ -116,6 +116,23 @@ class SwapChainEGLTests : public DawnTest {
         return encoder.Finish();
     }
 
+    void QueueDeferredWorkgroupError(const wgpu::Device& target) {
+        wgpu::ShaderModule mod = utils::CreateShaderModule(target, R"(
+            override kX : u32 = 1u;
+            @compute @workgroup_size(kX, 1, 1)
+            fn main() {}
+        )");
+        wgpu::ConstantEntry ce;
+        ce.key = "kX";
+        ce.value = 999999.0;
+        wgpu::ComputePipelineDescriptor cpd;
+        cpd.compute.module = mod;
+        cpd.compute.entryPoint = "main";
+        cpd.compute.constantCount = 1;
+        cpd.compute.constants = &ce;
+        target.CreateComputePipeline(&cpd);
+    }
+
     void PresentColor(const wgpu::Device& target,
                       Window* window,
                       wgpu::Color color,
@@ -241,6 +258,90 @@ TEST_P(SwapChainEGLTests, ReconfigureRetiresFallbackFramesWhileIdle) {
     EXPECT_EQ(TextureBytes(), baseline + (kSize / 2) * (kSize / 2) * 4);
     window.surface.Unconfigure();
     EXPECT_EQ(TextureBytes(), baseline);
+}
+
+// A dropped deferred full WriteTexture upload on a recycled fallback frame must not mark the
+// frame initialized and expose pixels from two frames earlier.
+TEST_P(SwapChainEGLTests, DroppedDeferredWriteTextureStillClearsRecycledFrame) {
+    DAWN_TEST_UNSUPPORTED_IF(UsesWire());
+    Window window;
+    ASSERT_NO_FATAL_FAILURE(CreateWindow(&window));
+    wgpu::SurfaceConfiguration config = FallbackConfig(device);
+    config.usage |= wgpu::TextureUsage::CopyDst;
+    window.surface.Configure(&config);
+    ASSERT_NO_FATAL_FAILURE(PresentColor(device, &window, {1, 0, 0, 1}, utils::RGBA8::kRed));
+    ASSERT_NO_FATAL_FAILURE(PresentColor(device, &window, {0, 1, 0, 1}, utils::RGBA8::kGreen));
+
+    wgpu::SurfaceTexture frame;
+    window.surface.GetCurrentTexture(&frame);
+    ASSERT_EQ(frame.status, wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal);
+    std::vector<uint8_t> blue(kSize * kSize * 4, 0);
+    for (size_t i = 0; i < blue.size(); i += 4) {
+        blue[i + 2] = 255;
+        blue[i + 3] = 255;
+    }
+    wgpu::TexelCopyTextureInfo dst;
+    dst.texture = frame.texture;
+    wgpu::TexelCopyBufferLayout layout;
+    layout.bytesPerRow = kSize * 4;
+    layout.rowsPerImage = kSize;
+    wgpu::Extent3D extent = {kSize, kSize, 1};
+
+    ASSERT_DEVICE_ERROR([&] {
+        QueueDeferredWorkgroupError(device);
+        queue.WriteTexture(&dst, blue.data(), blue.size(), &layout, &extent);
+        queue.Submit(0, nullptr);
+    }());
+    ASSERT_EQ(window.surface.Present(), wgpu::Status::Success);
+    ASSERT_NO_FATAL_FAILURE(CheckFrame(window.reader.get(), utils::RGBA8(0, 0, 0, 255)));
+    window.surface.Unconfigure();
+}
+
+// If an earlier deferred error drops fallback storage creation before Present(), the failed
+// present clears the uncreated slot so subsequent frames on the live device succeed.
+TEST_P(SwapChainEGLTests, DroppedFallbackCreationRecoversOnSubsequentFrames) {
+    DAWN_TEST_UNSUPPORTED_IF(UsesWire());
+    Window window;
+    ASSERT_NO_FATAL_FAILURE(CreateWindow(&window));
+    wgpu::SurfaceConfiguration config = FallbackConfig(device);
+    window.surface.Configure(&config);
+    const uint64_t baseline = TextureBytes();
+
+    ASSERT_DEVICE_ERROR([&] {
+        QueueDeferredWorkgroupError(device);
+        wgpu::SurfaceTexture dropped;
+        window.surface.GetCurrentTexture(&dropped);
+        ASSERT_EQ(dropped.status, wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal);
+        window.surface.Present();
+    }());
+
+    ASSERT_NO_FATAL_FAILURE(PresentColor(device, &window, {0, 1, 0, 1}, utils::RGBA8::kGreen));
+    ASSERT_NO_FATAL_FAILURE(PresentColor(device, &window, {0, 0, 1, 1}, utils::RGBA8::kBlue));
+    window.surface.Unconfigure();
+    EXPECT_EQ(TextureBytes(), baseline);
+}
+
+// After a failed Configure() targeting another device leaves the original swapchain attached,
+// deferred errors flushed by Present() remain attributed to the original owning device.
+TEST_P(SwapChainEGLTests, FailedDeviceSwitchKeepsPresentErrorOnOriginalDevice) {
+    DAWN_TEST_UNSUPPORTED_IF(UsesWire());
+    Window window;
+    ASSERT_NO_FATAL_FAILURE(CreateWindow(&window));
+    wgpu::SurfaceConfiguration config = FallbackConfig(device);
+    window.surface.Configure(&config);
+    wgpu::SurfaceTexture frame;
+    window.surface.GetCurrentTexture(&frame);
+    ASSERT_EQ(frame.status, wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal);
+
+    wgpu::Device other = CreateDevice();
+    wgpu::SurfaceConfiguration invalid = FallbackConfig(other, 0);
+    ASSERT_DEVICE_ERROR_ON(other, window.surface.Configure(&invalid));
+
+    ASSERT_DEVICE_ERROR_ON(device, [&] {
+        QueueDeferredWorkgroupError(device);
+        window.surface.Present();
+    }());
+    window.surface.Unconfigure();
 }
 
 DAWN_INSTANTIATE_TEST(SwapChainEGLTests, OpenGLESBackend(), OpenGLESBackend({"gl_defer"}));

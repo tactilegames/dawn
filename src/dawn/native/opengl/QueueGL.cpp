@@ -166,23 +166,22 @@ MaybeError Queue::WriteTextureImpl(const TexelCopyTextureInfo& destination,
     }
 
     SubresourceRange range = GetSubresourcesAffectedByCopy(textureCopy, writeSizePixel);
-    bool ensureInitialized = false;
-    if (IsCompleteSubresourceCopiedTo(destination.texture, writeSizePixel, destination.mipLevel,
-                                      destination.aspect)) {
-        destination.texture->SetIsSubresourceContentInitialized(true, range);
-    } else {
-        ensureInitialized = true;
-    }
+    bool complete = IsCompleteSubresourceCopiedTo(destination.texture, writeSizePixel,
+                                                  destination.mipLevel, destination.aspect);
 
     return device->EnqueueGL(
         data,
-        [ensureInitialized, dest = Ref<Texture>(ToBackend(destination.texture)), range, textureCopy,
+        [complete, dest = Ref<Texture>(ToBackend(destination.texture)), range, textureCopy,
          dataLayout = TexelCopyBufferLayout(dataLayout), writeSizePixel = Extent3D(writeSizePixel)](
             const OpenGLFunctions& gl, Span<const std::byte> data) -> MaybeError {
-            if (ensureInitialized) {
+            if (!complete) {
                 DAWN_TRY(dest->EnsureSubresourceContentInitialized(gl, range));
             }
-            return DoTexSubImage(gl, textureCopy, data.data(), dataLayout, writeSizePixel);
+            DAWN_TRY(DoTexSubImage(gl, textureCopy, data.data(), dataLayout, writeSizePixel));
+            if (complete) {
+                dest->SetIsSubresourceContentInitialized(true, range);
+            }
+            return {};
         });
 }
 

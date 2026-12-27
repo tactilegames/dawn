@@ -184,7 +184,28 @@ MaybeError SwapChainEGL::PresentImpl() {
 
     if (!mFrameInWindow) {
         // Flush deferred texture creation/clears before ensuring lazy initialization and blitting.
-        DAWN_TRY(device->FlushPendingGLCommands());
+        MaybeError flushErr = device->FlushPendingGLCommands();
+        // Drop any fallback slot whose deferred GL creation was discarded by an earlier error
+        // (either in this flush or an earlier Submit/Tick/retirement drain).
+        for (Ref<Texture>& slot : mStorage) {
+            if (slot != nullptr &&
+                (slot->IsCreationDropped() || slot->GetCreatedTextureHandle() == 0)) {
+                slot->APIDestroy();
+                slot = nullptr;
+            }
+        }
+        if (flushErr.IsError() || mTexture->IsCreationDropped() ||
+            mTexture->GetCreatedTextureHandle() == 0) {
+            mTexture->APIDestroy();
+            mTexture = nullptr;
+            mTextureView = nullptr;
+            ForgetDestroyedCurrentTexture();
+            if (flushErr.IsError()) {
+                return flushErr;
+            }
+            return DAWN_VALIDATION_ERROR(
+                "Fallback swapchain texture storage creation was dropped by an earlier error.");
+        }
     }
 
     // Do the reverse-Y blit from the fake surface texture to the default framebuffer.
@@ -307,6 +328,10 @@ ResultOrError<SwapChainTextureInfo> SwapChainEGL::GetCurrentTextureImpl() {
         // Keep the storage, but give each frame its own texture lifetime and clear state.
         Ref<Texture>& storage = mStorage[mNextStorage];
         mNextStorage = (mNextStorage + 1) % mStorage.size();
+        if (storage != nullptr && storage->IsCreationDropped()) {
+            storage->APIDestroy();
+            storage = nullptr;
+        }
         if (storage == nullptr) {
             Ref<TextureBase> created;
             DAWN_TRY_ASSIGN(created, GetDevice()->CreateTexture(&desc));
@@ -337,17 +362,33 @@ MaybeError SwapChainEGL::RetireFallbackStorage() {
     }
     DAWN_ASSERT(!mFrameInWindow);
     Device* device = ToBackend(GetDevice());
-    // Drain unrelated pending GL work before enqueuing our texture deletions so an earlier
-    // deferred error cannot discard them.
+    // Hold one current context across both drains so deleting the retiring fallback textures
+    // cannot fail on a second context bind after draining prior pending work.
+    ResultOrError<ContextEGL::ScopedMakeCurrent> maybeContext = device->GetContext()->MakeCurrent();
+    if (maybeContext.IsError()) {
+        ReleaseFrameTextures();
+        return maybeContext.AcquireError();
+    }
+    ContextEGL::ScopedMakeCurrent scopedCurrentContext = maybeContext.AcquireSuccess();
     MaybeError prior = device->FlushPendingGLCommands();
     ReleaseFrameTextures();
-    // An idle surface may never submit again. Run deferred deletions while the device is live.
     MaybeError retired = device->FlushPendingGLCommands();
-    if (prior.IsError()) {
-        IgnoreErrors(std::move(retired));
-        return prior;
-    }
-    return retired;
+    MaybeError endErr = scopedCurrentContext.End();
+    // Preserve every error on the owning device without using IgnoreErrors (which asserts on OOM
+    // and would silently discard DeviceLost behind an earlier Validation error).
+    MaybeError result;
+    auto keep = [&](MaybeError err) {
+        if (err.IsError()) {
+            if (result.IsError()) {
+                [[maybe_unused]] bool consumed = device->ConsumedError(std::move(result));
+            }
+            result = std::move(err);
+        }
+    };
+    keep(std::move(prior));
+    keep(std::move(retired));
+    keep(std::move(endErr));
+    return result;
 }
 
 void SwapChainEGL::DetachFromSurfaceImpl() {
