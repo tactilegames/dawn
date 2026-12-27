@@ -135,6 +135,7 @@ class Texture final : public TextureBase {
     GLuint mTextureHandle;
     GLuint mRenderbufferHandle;
     bool mCreationDropped = false;
+    bool mAbandoned = false;
     OwnsHandle mOwnsHandle = OwnsHandle::No;
     GLenum mTarget;
     Ref<Texture> mStorage;

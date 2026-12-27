@@ -33,6 +33,7 @@
 #include "src/dawn/native/BlitBufferToDepthStencil.h"
 #include "src/dawn/native/CommandBuffer.h"
 #include "src/dawn/native/CommandEncoder.h"
+#include "src/dawn/native/ErrorData.h"
 #include "src/dawn/native/opengl/BufferGL.h"
 #include "src/dawn/native/opengl/CommandBufferGL.h"
 #include "src/dawn/native/opengl/DeviceGL.h"
@@ -174,6 +175,9 @@ MaybeError Queue::WriteTextureImpl(const TexelCopyTextureInfo& destination,
         [complete, dest = Ref<Texture>(ToBackend(destination.texture)), range, textureCopy,
          dataLayout = TexelCopyBufferLayout(dataLayout), writeSizePixel = Extent3D(writeSizePixel)](
             const OpenGLFunctions& gl, Span<const std::byte> data) -> MaybeError {
+            if (dest->GetCreatedTextureHandle() == 0) {
+                return {};
+            }
             if (!complete) {
                 DAWN_TRY(dest->EnsureSubresourceContentInitialized(gl, range));
             }
@@ -347,13 +351,24 @@ void Queue::ForceEventualFlushOfCommands() {
 
 MaybeError Queue::WaitForIdleForDestructionImpl() {
     Device* device = ToBackend(GetDevice());
-    return device->EnqueueAndFlushGL([this](const OpenGLFunctions& gl) -> MaybeError {
+    MaybeError err = device->EnqueueAndFlushGL([this](const OpenGLFunctions& gl) -> MaybeError {
         DAWN_GL_TRY(gl, Finish());
         DAWN_TRY(CheckPassedSerials());
         DAWN_ASSERT(mFencesInFlight->empty());
         mHasPendingUnsignaledCommands = false;
         return {};
     });
+    if (err.IsError()) {
+        std::unique_ptr<ErrorData> errorData = err.AcquireError();
+        // ExecutionQueue::WaitForIdleForDestruction forwards this error to IgnoreErrors(), which
+        // asserts on OutOfMemory (for example a persistent EGL_BAD_ALLOC on eglMakeCurrent while
+        // tearing down a lost device). Surface it as DeviceLost so teardown completes cleanly.
+        if (errorData->GetType() == InternalErrorType::OutOfMemory) {
+            return DAWN_DEVICE_LOST_ERROR(errorData->GetMessage());
+        }
+        return std::move(errorData);
+    }
+    return {};
 }
 
 }  // namespace dawn::native::opengl

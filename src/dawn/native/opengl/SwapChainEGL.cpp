@@ -67,15 +67,7 @@ void SwapChainEGL::DeleteBlitFramebuffer() {
     }
     GLuint fbo = mBlitFbo;
     mBlitFbo = 0;
-    Device* device = ToBackend(GetDevice());
-    MaybeError err = device->EnqueueGL([fbo](const OpenGLFunctions& gl) -> MaybeError {
-        DAWN_GL_TRY_IGNORE_ERRORS(gl, DeleteFramebuffers(1, &fbo));
-        return {};
-    });
-    if (err.IsError()) {
-        device->DeferDeleteFramebuffer(fbo);
-        [[maybe_unused]] auto ignored = err.AcquireError();
-    }
+    ToBackend(GetDevice())->DeferDeleteFramebuffer(fbo);
 }
 
 MaybeError SwapChainEGL::Initialize(SwapChainBase* previousSwapChain) {
@@ -420,6 +412,23 @@ void SwapChainEGL::DetachFromSurfaceImpl() {
     }
 
     DeleteBlitFramebuffer();
+    if (!mFrameInWindow && (mStorage[0] != nullptr || mStorage[1] != nullptr)) {
+        Device* device = ToBackend(GetDevice());
+        ResultOrError<ContextEGL::ScopedMakeCurrent> maybeContext =
+            device->GetContext()->MakeCurrent();
+        if (maybeContext.IsError()) {
+            [[maybe_unused]] auto ignored = maybeContext.AcquireError();
+            AbandonFrameTexturesWithoutContext();
+            return;
+        }
+        ContextEGL::ScopedMakeCurrent scopedCurrentContext = maybeContext.AcquireSuccess();
+        ReleaseFrameTextures();
+        MaybeError endErr = scopedCurrentContext.End();
+        if (endErr.IsError()) {
+            [[maybe_unused]] auto ignored = endErr.AcquireError();
+        }
+        return;
+    }
     ReleaseFrameTextures();
 }
 
