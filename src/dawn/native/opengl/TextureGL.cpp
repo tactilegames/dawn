@@ -302,7 +302,7 @@ ResultOrError<Ref<Texture>> Texture::Create(Device* device,
                 }
             }
         };
-        auto guard = std::make_shared<CreateGuard>(CreateGuard{texture, false});
+        std::shared_ptr<CreateGuard> guard(new CreateGuard{texture, false});
         DAWN_TRY(device->EnqueueGL([texture, clear, guard](const OpenGLFunctions& gl) -> MaybeError {
             DAWN_GL_TRY(gl, GenTextures(1, &texture->mTextureHandle));
 
