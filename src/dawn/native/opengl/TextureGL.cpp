@@ -262,8 +262,22 @@ ResultOrError<Ref<Texture>> Texture::Create(Device* device,
     // Wrap the handle in a Texture class early so that it is deleted if initialization fails
     Ref<Texture> texture = AcquireRef(new Texture(device, descriptor, 0, OwnsHandle::Yes));
 
+    struct CreateGuard {
+        Ref<Texture> tex;
+        bool done = false;
+        ~CreateGuard() {
+            if (!done && tex != nullptr) {
+                tex->MarkCreationDropped();
+            }
+        }
+    };
     if (texture->IsRenderbuffer()) {
-        DAWN_TRY(device->EnqueueGL([texture, device](const OpenGLFunctions& gl) -> MaybeError {
+        std::shared_ptr<CreateGuard> guard(new CreateGuard{texture, false});
+        DAWN_TRY(device->EnqueueGL([texture, device, guard](const OpenGLFunctions& gl) -> MaybeError {
+            if (texture->IsDestroyed()) {
+                guard->done = true;
+                return {};
+            }
             DAWN_GL_TRY(gl, GenRenderbuffers(1, &texture->mRenderbufferHandle));
 
             const GLFormat& glFormat = texture->GetGLFormat();
@@ -289,21 +303,17 @@ ResultOrError<Ref<Texture>> Texture::Create(Device* device,
                 DAWN_GL_TRY(gl, RenderbufferStorage(GL_RENDERBUFFER, glFormat.internalFormat, width,
                                                     height));
             }
+            guard->done = true;
             return {};
         }));
     } else {
         bool clear = device->IsToggleEnabled(Toggle::NonzeroClearResourcesOnCreationForTesting);
-        struct CreateGuard {
-            Ref<Texture> tex;
-            bool done = false;
-            ~CreateGuard() {
-                if (!done && tex != nullptr) {
-                    tex->MarkCreationDropped();
-                }
-            }
-        };
         std::shared_ptr<CreateGuard> guard(new CreateGuard{texture, false});
         DAWN_TRY(device->EnqueueGL([texture, clear, guard](const OpenGLFunctions& gl) -> MaybeError {
+            if (texture->IsDestroyed()) {
+                guard->done = true;
+                return {};
+            }
             DAWN_GL_TRY(gl, GenTextures(1, &texture->mTextureHandle));
 
             GLenum target = texture->GetGLTarget();
@@ -367,8 +377,17 @@ bool Texture::IsRenderbuffer() const {
 
 void Texture::DestroyImpl(DestroyReason reason) {
     TextureBase::DestroyImpl(reason);
+    if (mStorage != nullptr) {
+        if (mStorage->mActiveAlias == this) {
+            mStorage->mActiveAlias = nullptr;
+        }
+        return;
+    }
     if (mOwnsHandle == OwnsHandle::Yes) {
         if (IsRenderbuffer()) {
+            if (mCreationDropped && mRenderbufferHandle == 0) {
+                return;
+            }
             IgnoreErrors(ToBackend(GetDevice())
                              ->EnqueueDestroyGL(
                                  this, &Texture::GetCreatedRenderbufferHandle, reason,
@@ -379,6 +398,9 @@ void Texture::DestroyImpl(DestroyReason reason) {
                                      return {};
                                  }));
         } else {
+            if (mCreationDropped && mTextureHandle == 0) {
+                return;
+            }
             IgnoreErrors(ToBackend(GetDevice())
                              ->EnqueueDestroyGL(
                                  this, &Texture::GetCreatedTextureHandle, reason,
@@ -512,6 +534,17 @@ GLuint Texture::GetCreatedTextureHandle() const {
     return mTextureHandle;
 }
 
+GLuint Texture::TakeOwnedTextureHandle() {
+    DAWN_ASSERT(mStorage == nullptr && !IsRenderbuffer());
+    if (mOwnsHandle != OwnsHandle::Yes) {
+        return 0;
+    }
+    GLuint handle = mTextureHandle;
+    mTextureHandle = 0;
+    mOwnsHandle = OwnsHandle::No;
+    return handle;
+}
+
 bool Texture::IsCreationDropped() const {
     if (mStorage != nullptr) {
         return mStorage->IsCreationDropped();
@@ -521,6 +554,16 @@ bool Texture::IsCreationDropped() const {
 
 void Texture::MarkCreationDropped() {
     mCreationDropped = true;
+    // Immediately invalidate any live swapchain alias and this texture so subsequent API calls
+    // fail validation cleanly instead of enqueuing GL work against a zero handle.
+    if (mActiveAlias != nullptr) {
+        Texture* alias = mActiveAlias;
+        mActiveAlias = nullptr;
+        alias->Destroy();
+    }
+    if (!IsDestroyed()) {
+        Destroy();
+    }
 }
 
 // static
@@ -529,6 +572,7 @@ Ref<Texture> Texture::CreateAlias(Device* device,
                                   Ref<Texture> storage) {
     DAWN_ASSERT(!storage->IsRenderbuffer());
     Ref<Texture> texture = AcquireRef(new Texture(device, descriptor, 0, OwnsHandle::No));
+    storage->mActiveAlias = texture.Get();
     texture->mStorage = std::move(storage);
     return texture;
 }

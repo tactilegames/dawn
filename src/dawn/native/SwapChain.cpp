@@ -124,6 +124,9 @@ void SwapChainBase::SetIsAttached() {
 }
 
 ResultOrError<SurfaceTexture> SwapChainBase::GetCurrentTexture() {
+    if (mCurrentTextureInfo.texture != nullptr && IsCurrentTextureInvalidated()) {
+        ForgetDestroyedCurrentTexture();
+    }
     if (mCurrentTextureInfo.texture == nullptr) {
         DAWN_TRY_ASSIGN(mCurrentTextureInfo, GetCurrentTextureImpl());
     }

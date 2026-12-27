@@ -482,19 +482,50 @@ MaybeError Device::TickImpl() {
     return {};
 }
 
+void Device::DeferDeleteTexture(GLuint handle) {
+    if (handle != 0) {
+        mDeferredDeleteTextures.Use([handle](auto handles) { handles->push_back(handle); });
+    }
+}
+
+void Device::DeferDeleteFramebuffer(GLuint handle) {
+    if (handle != 0) {
+        mDeferredDeleteFramebuffers.Use([handle](auto handles) { handles->push_back(handle); });
+    }
+}
+
+void Device::DrainDeferredDeletions(const OpenGLFunctions& gl) {
+    std::vector<GLuint> textures;
+    mDeferredDeleteTextures.Use([&](auto deferred) { std::swap(textures, *deferred); });
+    if (!textures.empty()) {
+        gl.DeleteTextures(static_cast<GLsizei>(textures.size()), textures.data());
+    }
+    std::vector<GLuint> framebuffers;
+    mDeferredDeleteFramebuffers.Use([&](auto deferred) { std::swap(framebuffers, *deferred); });
+    if (!framebuffers.empty()) {
+        gl.DeleteFramebuffers(static_cast<GLsizei>(framebuffers.size()), framebuffers.data());
+    }
+}
+
 MaybeError Device::FlushPendingGLCommands() {
     std::vector<GLWorkFunc> workList;
     mPendingGLWorkList.Use([&](auto pendingList) { std::swap(workList, *pendingList); });
+    bool hasDeferredDeletes =
+        mDeferredDeleteTextures.Use([](auto deferred) { return !deferred->empty(); }) ||
+        mDeferredDeleteFramebuffers.Use([](auto deferred) { return !deferred->empty(); });
 
-    if (workList.empty()) {
+    if (workList.empty() && !hasDeferredDeletes) {
         return {};
     }
 
     ContextEGL::ScopedMakeCurrent scopedCurrentContext;
     DAWN_TRY_ASSIGN(scopedCurrentContext, mContext->MakeCurrent());
-    MarkGLUsed(ExecutionQueueBase::SubmitMode::Normal);
-    for (auto& work : workList) {
-        DAWN_TRY(work(mGL));
+    DrainDeferredDeletions(mGL);
+    if (!workList.empty()) {
+        MarkGLUsed(ExecutionQueueBase::SubmitMode::Normal);
+        for (auto& work : workList) {
+            DAWN_TRY(work(mGL));
+        }
     }
     return scopedCurrentContext.End();
 }
@@ -517,6 +548,23 @@ MaybeError Device::CopyFromStagingToTextureImpl(BufferBase* source,
 
 void Device::DestroyImpl(DestroyReason reason) {
     DAWN_ASSERT(GetState() == State::Disconnected);
+
+    bool hasDeferredDeletes =
+        mDeferredDeleteTextures.Use([](auto deferred) { return !deferred->empty(); }) ||
+        mDeferredDeleteFramebuffers.Use([](auto deferred) { return !deferred->empty(); });
+    if (hasDeferredDeletes && mContext != nullptr) {
+        ResultOrError<ContextEGL::ScopedMakeCurrent> maybeContext = mContext->MakeCurrent();
+        if (maybeContext.IsSuccess()) {
+            ContextEGL::ScopedMakeCurrent scopedCurrentContext = maybeContext.AcquireSuccess();
+            DrainDeferredDeletions(mGL);
+            MaybeError endErr = scopedCurrentContext.End();
+            if (endErr.IsError()) {
+                [[maybe_unused]] auto ignored = endErr.AcquireError();
+            }
+        } else {
+            [[maybe_unused]] auto ignored = maybeContext.AcquireError();
+        }
+    }
 
     mTextureBuiltinsBuffer = nullptr;
 }

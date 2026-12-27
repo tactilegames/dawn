@@ -70,6 +70,7 @@ class SwapChainEGL final : public SwapChainBase {
     // Deletes the blit framebuffer, if any, on the device's GL queue.
     void DeleteBlitFramebuffer();
     void ReleaseFrameTextures();
+    void AbandonFrameTexturesWithoutContext();
     MaybeError RetireFallbackStorage();
 
     // Drawing straight into the window (Toggle::GLDrawSwapChainIntoWindow): the frame keeps Dawn's
@@ -83,6 +84,7 @@ class SwapChainEGL final : public SwapChainBase {
 
     MaybeError PresentImpl() override;
     ResultOrError<SwapChainTextureInfo> GetCurrentTextureImpl() override;
+    bool IsCurrentTextureInvalidated() const override;
     MaybeError PrepareForRecycling() override;
     void DetachFromSurfaceImpl() override;
 };

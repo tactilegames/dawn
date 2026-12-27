@@ -162,6 +162,12 @@ class Device final : public DeviceBase {
     // Flush any pending GL commands enqueued via EnqueueGL().
     MaybeError FlushPendingGLCommands();
 
+    // Queue GL texture/framebuffer handles whose owner was destroyed while the EGL context could
+    // not be made current; drained on the next successful MakeCurrent() or guarded device teardown.
+    void DeferDeleteTexture(GLuint handle);
+    void DeferDeleteFramebuffer(GLuint handle);
+    void DrainDeferredDeletions(const OpenGLFunctions& gl);
+
     // Shortcut for EnqueueGL + FlushPendingGLCommands.
     // Note: this will flush any pending GL work before running the provided function.
     template <typename Fn>
@@ -182,6 +188,7 @@ class Device final : public DeviceBase {
         -> std::invoke_result_t<Fn, const OpenGLFunctions&> {
         ContextEGL::ScopedMakeCurrent scopedCurrentContext;
         DAWN_TRY_ASSIGN(scopedCurrentContext, mContext->MakeCurrent());
+        DrainDeferredDeletions(mGL);
 
         MarkGLUsed(submitMode);
 
@@ -298,6 +305,8 @@ class Device final : public DeviceBase {
     const OpenGLFunctions mGL;
 
     MutexProtected<std::vector<GLWorkFunc>> mPendingGLWorkList;
+    MutexProtected<std::vector<GLuint>> mDeferredDeleteTextures;
+    MutexProtected<std::vector<GLuint>> mDeferredDeleteFramebuffers;
 
     GLFormatTable mFormatTable;
     std::unique_ptr<ContextEGL> mContext;

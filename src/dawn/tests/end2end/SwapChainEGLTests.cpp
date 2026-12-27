@@ -260,9 +260,13 @@ TEST_P(SwapChainEGLTests, ReconfigureRetiresFallbackFramesWhileIdle) {
     EXPECT_EQ(TextureBytes(), baseline);
 }
 
+DAWN_INSTANTIATE_TEST(SwapChainEGLTests, OpenGLESBackend(), OpenGLESBackend({"gl_defer"}));
+
+class SwapChainEGLDeferredTests : public SwapChainEGLTests {};
+
 // A dropped deferred full WriteTexture upload on a recycled fallback frame must not mark the
 // frame initialized and expose pixels from two frames earlier.
-TEST_P(SwapChainEGLTests, DroppedDeferredWriteTextureStillClearsRecycledFrame) {
+TEST_P(SwapChainEGLDeferredTests, DroppedDeferredWriteTextureStillClearsRecycledFrame) {
     DAWN_TEST_UNSUPPORTED_IF(UsesWire());
     Window window;
     ASSERT_NO_FATAL_FAILURE(CreateWindow(&window));
@@ -299,7 +303,7 @@ TEST_P(SwapChainEGLTests, DroppedDeferredWriteTextureStillClearsRecycledFrame) {
 
 // If an earlier deferred error drops fallback storage creation before Present(), the failed
 // present clears the uncreated slot so subsequent frames on the live device succeed.
-TEST_P(SwapChainEGLTests, DroppedFallbackCreationRecoversOnSubsequentFrames) {
+TEST_P(SwapChainEGLDeferredTests, DroppedFallbackCreationRecoversOnSubsequentFrames) {
     DAWN_TEST_UNSUPPORTED_IF(UsesWire());
     Window window;
     ASSERT_NO_FATAL_FAILURE(CreateWindow(&window));
@@ -321,9 +325,53 @@ TEST_P(SwapChainEGLTests, DroppedFallbackCreationRecoversOnSubsequentFrames) {
     EXPECT_EQ(TextureBytes(), baseline);
 }
 
+// Once a failed Submit drops deferred fallback storage creation, the held alias rejects further
+// writes/submits via validation and a repeat GetCurrentTexture() reacquires a live frame.
+TEST_P(SwapChainEGLDeferredTests, DroppedFallbackCreationRejectsStaleUsesAndReacquires) {
+    DAWN_TEST_UNSUPPORTED_IF(UsesWire());
+    Window window;
+    ASSERT_NO_FATAL_FAILURE(CreateWindow(&window));
+    wgpu::SurfaceConfiguration config = FallbackConfig(device);
+    config.usage |= wgpu::TextureUsage::CopyDst;
+    window.surface.Configure(&config);
+
+    wgpu::SurfaceTexture dropped;
+    ASSERT_DEVICE_ERROR([&] {
+        QueueDeferredWorkgroupError(device);
+        window.surface.GetCurrentTexture(&dropped);
+        ASSERT_EQ(dropped.status, wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal);
+        queue.Submit(0, nullptr);
+    }());
+
+    std::vector<uint8_t> blue(kSize * kSize * 4, 255);
+    wgpu::TexelCopyTextureInfo dst;
+    dst.texture = dropped.texture;
+    wgpu::TexelCopyBufferLayout layout;
+    layout.bytesPerRow = kSize * 4;
+    layout.rowsPerImage = kSize;
+    wgpu::Extent3D extent = {kSize, kSize, 1};
+    ASSERT_DEVICE_ERROR(queue.WriteTexture(&dst, blue.data(), blue.size(), &layout, &extent));
+
+    wgpu::CommandEncoder encoder = device.CreateCommandEncoder();
+    wgpu::RenderPassColorAttachment attachment;
+    attachment.view = dropped.texture.CreateView();
+    attachment.loadOp = wgpu::LoadOp::Clear;
+    attachment.storeOp = wgpu::StoreOp::Store;
+    attachment.clearValue = {1, 0, 0, 1};
+    wgpu::RenderPassDescriptor passDesc;
+    passDesc.colorAttachmentCount = 1;
+    passDesc.colorAttachments = &attachment;
+    encoder.BeginRenderPass(&passDesc).End();
+    wgpu::CommandBuffer commands = encoder.Finish();
+    ASSERT_DEVICE_ERROR(queue.Submit(1, &commands));
+
+    ASSERT_NO_FATAL_FAILURE(PresentColor(device, &window, {0, 1, 0, 1}, utils::RGBA8::kGreen));
+    window.surface.Unconfigure();
+}
+
 // After a failed Configure() targeting another device leaves the original swapchain attached,
 // deferred errors flushed by Present() remain attributed to the original owning device.
-TEST_P(SwapChainEGLTests, FailedDeviceSwitchKeepsPresentErrorOnOriginalDevice) {
+TEST_P(SwapChainEGLDeferredTests, FailedDeviceSwitchKeepsPresentErrorOnOriginalDevice) {
     DAWN_TEST_UNSUPPORTED_IF(UsesWire());
     Window window;
     ASSERT_NO_FATAL_FAILURE(CreateWindow(&window));
@@ -337,14 +385,13 @@ TEST_P(SwapChainEGLTests, FailedDeviceSwitchKeepsPresentErrorOnOriginalDevice) {
     wgpu::SurfaceConfiguration invalid = FallbackConfig(other, 0);
     ASSERT_DEVICE_ERROR_ON(other, window.surface.Configure(&invalid));
 
-    ASSERT_DEVICE_ERROR_ON(device, [&] {
-        QueueDeferredWorkgroupError(device);
-        window.surface.Present();
-    }());
+    // In gl_defer, pipeline compilation is deferred until Present() flushes pending GL commands.
+    QueueDeferredWorkgroupError(device);
+    ASSERT_DEVICE_ERROR_ON(device, window.surface.Present());
     window.surface.Unconfigure();
 }
 
-DAWN_INSTANTIATE_TEST(SwapChainEGLTests, OpenGLESBackend(), OpenGLESBackend({"gl_defer"}));
+DAWN_INSTANTIATE_TEST(SwapChainEGLDeferredTests, OpenGLESBackend({"gl_defer"}));
 
 #if defined(DAWN_ENABLE_ERROR_INJECTION)
 

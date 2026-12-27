@@ -93,6 +93,10 @@ class SwapChainBase : public ApiObjectBase {
     // The backend destroyed the current texture outside Present(), for example while a
     // configuration retired its frame resources. The next GetCurrentTexture() acquires a new one.
     void ForgetDestroyedCurrentTexture();
+    // True when the current texture was invalidated by a dropped deferred backend creation so a
+    // repeat GetCurrentTexture() before Present() must acquire a fresh frame instead of returning
+    // the dead alias.
+    virtual bool IsCurrentTextureInvalidated() const { return false; }
 
   private:
     // Detaches the swapchain from its surface if it is still attached, which is the case when the

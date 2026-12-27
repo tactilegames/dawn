@@ -98,6 +98,9 @@ class Texture final : public TextureBase {
     // Handle without asserting creation succeeded: follows `mStorage` on aliases and returns 0
     // when an earlier deferred error dropped creation.
     GLuint GetCreatedTextureHandle() const;
+    // Detaches ownership of this texture's GL handle so the caller can destroy the Dawn object
+    // without touching GL/EGL and defer deletion until a valid context is current.
+    GLuint TakeOwnedTextureHandle();
     bool IsCreationDropped() const;
     void MarkCreationDropped();
     GLuint GetRenderbufferHandle() const;
@@ -135,6 +138,9 @@ class Texture final : public TextureBase {
     OwnsHandle mOwnsHandle = OwnsHandle::No;
     GLenum mTarget;
     Ref<Texture> mStorage;
+    // Non-owning pointer to the live swapchain frame alias currently backed by this storage,
+    // cleared when that alias is destroyed.
+    raw_ptr<Texture> mActiveAlias = nullptr;
     // Owned by the swapchain, which clears both before the frame's texture is destroyed.
     raw_ptr<DefaultFramebufferAlias> mDefaultFramebufferAlias = nullptr;
     raw_ptr<DefaultFramebufferAlias> mWindowDepthStencilOf = nullptr;

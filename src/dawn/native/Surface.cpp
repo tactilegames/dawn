@@ -648,12 +648,15 @@ wgpu::Status Surface::APIGetCapabilities(AdapterBase* adapter,
 }
 
 void Surface::APIGetCurrentTexture(SurfaceTexture* surfaceTexture) const {
+    Ref<DeviceBase> swapChainDevice =
+        (!IsError() && mSwapChain.Get() != nullptr) ? Ref<DeviceBase>(mSwapChain->GetDevice())
+                                                    : nullptr;
     MaybeError maybeError = GetCurrentTexture(surfaceTexture);
 
     if (!GetCurrentDevice()) {
         [[maybe_unused]] bool error = mInstance->ConsumedError(std::move(maybeError));
-    } else if (!IsError() && mSwapChain.Get() != nullptr) {
-        [[maybe_unused]] bool error = mSwapChain->GetDevice()->ConsumedError(std::move(maybeError));
+    } else if (swapChainDevice != nullptr) {
+        [[maybe_unused]] bool error = swapChainDevice->ConsumedError(std::move(maybeError));
     } else {
         [[maybe_unused]] bool error = GetCurrentDevice()->ConsumedError(std::move(maybeError));
     }

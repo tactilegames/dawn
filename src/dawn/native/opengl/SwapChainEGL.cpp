@@ -67,10 +67,15 @@ void SwapChainEGL::DeleteBlitFramebuffer() {
     }
     GLuint fbo = mBlitFbo;
     mBlitFbo = 0;
-    IgnoreErrors(ToBackend(GetDevice())->EnqueueGL([fbo](const OpenGLFunctions& gl) -> MaybeError {
+    Device* device = ToBackend(GetDevice());
+    MaybeError err = device->EnqueueGL([fbo](const OpenGLFunctions& gl) -> MaybeError {
         DAWN_GL_TRY_IGNORE_ERRORS(gl, DeleteFramebuffers(1, &fbo));
         return {};
-    }));
+    });
+    if (err.IsError()) {
+        device->DeferDeleteFramebuffer(fbo);
+        [[maybe_unused]] auto ignored = err.AcquireError();
+    }
 }
 
 MaybeError SwapChainEGL::Initialize(SwapChainBase* previousSwapChain) {
@@ -325,13 +330,20 @@ ResultOrError<SwapChainTextureInfo> SwapChainEGL::GetCurrentTextureImpl() {
         device->GetContext()->SetFrameSurface(mEGLSurface);
         mFrameInWindow = true;
     } else {
+        if (mTexture != nullptr && mTexture->IsCreationDropped()) {
+            mTexture->APIDestroy();
+            mTexture = nullptr;
+            mTextureView = nullptr;
+        }
+        for (Ref<Texture>& slot : mStorage) {
+            if (slot != nullptr && slot->IsCreationDropped()) {
+                slot->APIDestroy();
+                slot = nullptr;
+            }
+        }
         // Keep the storage, but give each frame its own texture lifetime and clear state.
         Ref<Texture>& storage = mStorage[mNextStorage];
         mNextStorage = (mNextStorage + 1) % mStorage.size();
-        if (storage != nullptr && storage->IsCreationDropped()) {
-            storage->APIDestroy();
-            storage = nullptr;
-        }
         if (storage == nullptr) {
             Ref<TextureBase> created;
             DAWN_TRY_ASSIGN(created, GetDevice()->CreateTexture(&desc));
@@ -351,6 +363,10 @@ ResultOrError<SwapChainTextureInfo> SwapChainEGL::GetCurrentTextureImpl() {
     return info;
 }
 
+bool SwapChainEGL::IsCurrentTextureInvalidated() const {
+    return mTexture != nullptr && mTexture->IsCreationDropped();
+}
+
 MaybeError SwapChainEGL::PrepareForRecycling() {
     auto deviceGuard = GetDevice()->GetGuard();
     return RetireFallbackStorage();
@@ -366,7 +382,7 @@ MaybeError SwapChainEGL::RetireFallbackStorage() {
     // cannot fail on a second context bind after draining prior pending work.
     ResultOrError<ContextEGL::ScopedMakeCurrent> maybeContext = device->GetContext()->MakeCurrent();
     if (maybeContext.IsError()) {
-        ReleaseFrameTextures();
+        AbandonFrameTexturesWithoutContext();
         return maybeContext.AcquireError();
     }
     ContextEGL::ScopedMakeCurrent scopedCurrentContext = maybeContext.AcquireSuccess();
@@ -418,6 +434,26 @@ void SwapChainEGL::ReleaseFrameTextures() {
 
     for (Ref<Texture>& storage : mStorage) {
         if (storage != nullptr) {
+            storage->APIDestroy();
+            storage = nullptr;
+        }
+    }
+}
+
+void SwapChainEGL::AbandonFrameTexturesWithoutContext() {
+    if (mTexture != nullptr) {
+        mTexture->APIDestroy();
+        mTexture = nullptr;
+    }
+    mTextureView = nullptr;
+    ForgetDestroyedCurrentTexture();
+
+    Device* device = ToBackend(GetDevice());
+    for (Ref<Texture>& storage : mStorage) {
+        if (storage != nullptr) {
+            // Detach the GL handle before APIDestroy so immediate mode never retries a failing
+            // MakeCurrent() inside IgnoreErrors(); defer deletion until a valid context binds.
+            device->DeferDeleteTexture(storage->TakeOwnedTextureHandle());
             storage->APIDestroy();
             storage = nullptr;
         }
