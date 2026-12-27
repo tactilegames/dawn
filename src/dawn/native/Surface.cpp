@@ -653,10 +653,10 @@ void Surface::APIGetCurrentTexture(SurfaceTexture* surfaceTexture) const {
                                                     : nullptr;
     MaybeError maybeError = GetCurrentTexture(surfaceTexture);
 
-    if (!GetCurrentDevice()) {
-        [[maybe_unused]] bool error = mInstance->ConsumedError(std::move(maybeError));
-    } else if (swapChainDevice != nullptr) {
+    if (swapChainDevice != nullptr) {
         [[maybe_unused]] bool error = swapChainDevice->ConsumedError(std::move(maybeError));
+    } else if (!GetCurrentDevice()) {
+        [[maybe_unused]] bool error = mInstance->ConsumedError(std::move(maybeError));
     } else {
         [[maybe_unused]] bool error = GetCurrentDevice()->ConsumedError(std::move(maybeError));
     }
