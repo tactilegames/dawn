@@ -265,6 +265,31 @@ DAWN_INSTANTIATE_TEST(SwapChainEGLTests, OpenGLESBackend(), OpenGLESBackend({"gl
 
 class SwapChainEGLDeferredTests : public SwapChainEGLTests {};
 
+// Destroy with the third frame still acquired. The queued upload must precede deletion of
+// the first slot, even without an intervening Submit, Present or Unconfigure.
+TEST_P(SwapChainEGLDeferredTests, DestroyDeviceWithPendingRecycledUpload) {
+    DAWN_TEST_UNSUPPORTED_IF(UsesWire());
+    Window window;
+    ASSERT_NO_FATAL_FAILURE(CreateWindow(&window));
+    wgpu::SurfaceConfiguration config = FallbackConfig(device);
+    config.usage |= wgpu::TextureUsage::CopyDst;
+    window.surface.Configure(&config);
+    ASSERT_NO_FATAL_FAILURE(PresentColor(device, &window, {1, 0, 0, 1}, utils::RGBA8::kRed));
+    ASSERT_NO_FATAL_FAILURE(PresentColor(device, &window, {0, 1, 0, 1}, utils::RGBA8::kGreen));
+
+    wgpu::SurfaceTexture frame;
+    window.surface.GetCurrentTexture(&frame);
+    ASSERT_EQ(frame.status, wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal);
+    wgpu::TexelCopyTextureInfo dst;
+    dst.texture = frame.texture;
+    wgpu::TexelCopyBufferLayout layout;
+    layout.bytesPerRow = kSize * 4;
+    wgpu::Extent3D extent = {kSize, kSize, 1};
+    std::vector<uint8_t> pixels(kSize * kSize * 4);
+    queue.WriteTexture(&dst, pixels.data(), pixels.size(), &layout, &extent);
+    DestroyDevice();
+}
+
 // A dropped deferred full WriteTexture upload on a recycled fallback frame must not mark the
 // frame initialized and expose pixels from two frames earlier.
 TEST_P(SwapChainEGLDeferredTests, DroppedDeferredWriteTextureStillClearsRecycledFrame) {
@@ -385,6 +410,10 @@ TEST_P(SwapChainEGLDeferredTests, FailedDeviceSwitchKeepsPresentErrorOnOriginalD
     wgpu::Device other = CreateDevice();
     wgpu::SurfaceConfiguration invalid = FallbackConfig(other, 0);
     ASSERT_DEVICE_ERROR_ON(other, window.surface.Configure(&invalid));
+    wgpu::SurfaceTexture retained;
+    window.surface.GetCurrentTexture(&retained);
+    ASSERT_EQ(retained.status, wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal);
+    EXPECT_EQ(retained.texture.Get(), frame.texture.Get());
 
     // In gl_defer, pipeline compilation is deferred until Present() flushes pending GL commands.
     QueueDeferredWorkgroupError(device);

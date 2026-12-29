@@ -68,10 +68,12 @@ thread_local ContextEGL* gCurrentContextInScope = nullptr;
 MaybeError MakeContextCurrent(DisplayEGL* display, const ContextEGL::ContextState& state) {
     if (display->egl->GetCurrentContext() != state.context ||
         display->egl->GetCurrentSurface(EGL_DRAW) != state.drawSurface ||
-        display->egl->GetCurrentSurface(EGL_READ) != state.readSurface) {
-        EGLBoolean success = display->egl->MakeCurrent(display->GetDisplay(), state.drawSurface,
-
-                                                       state.readSurface, state.context);
+        display->egl->GetCurrentSurface(EGL_READ) != state.readSurface ||
+        display->egl->GetCurrentDisplay() != state.display) {
+        // Restoring an unbound thread still requires a valid display to release our context.
+        EGLDisplay target = state.display == EGL_NO_DISPLAY ? display->GetDisplay() : state.display;
+        EGLBoolean success = display->egl->MakeCurrent(target, state.drawSurface, state.readSurface,
+                                                       state.context);
 
         return CheckEGL(display->egl.get(), static_cast<EGLBoolean>(success == EGL_TRUE),
                         "eglMakeCurrent");
@@ -108,7 +110,8 @@ ContextEGL::~ContextEGL() {
         mOffscreenSurface = EGL_NO_SURFACE;
     }
     if (mState.context != EGL_NO_CONTEXT) {
-        if (mState.context == mDisplay->egl->GetCurrentContext()) {
+        if (mState.context == mDisplay->egl->GetCurrentContext() &&
+            mState.display == mDisplay->egl->GetCurrentDisplay()) {
             mDisplay->egl->MakeCurrent(mDisplay->GetDisplay(), EGL_NO_SURFACE, EGL_NO_SURFACE,
                                        EGL_NO_CONTEXT);
         }
@@ -206,6 +209,7 @@ MaybeError ContextEGL::Initialize(wgpu::BackendType backend,
     // The attrib list is finished with an EGL_NONE tag.
     attribs.push_back(EGL_NONE);
 
+    mState.display = mDisplay->GetDisplay();
     mState.context =
         egl.CreateContext(mDisplay->GetDisplay(), contextConfig, EGL_NO_CONTEXT, attribs.data());
     DAWN_TRY(CheckEGL(egl, mState.context != EGL_NO_CONTEXT, "eglCreateContext"));
@@ -333,8 +337,8 @@ EGLSurface ContextEGL::GetRestingSurface() const {
 // ContextState
 
 bool ContextEGL::ContextState::operator==(const ContextState& other) const {
-    return context == other.context && drawSurface == other.drawSurface &&
-           readSurface == other.readSurface;
+    return display == other.display && context == other.context &&
+           drawSurface == other.drawSurface && readSurface == other.readSurface;
 }
 
 bool ContextEGL::ContextState::operator!=(const ContextState& other) const {
@@ -375,6 +379,7 @@ MaybeError ContextEGL::ScopedMakeCurrent::Initialize() {
     }
     mLock = std::unique_lock<std::mutex>(mContext->mExclusiveMakeCurrentMutex);
 
+    mPrevState.display = mContext->mDisplay->egl->GetCurrentDisplay();
     mPrevState.context = mContext->mDisplay->egl->GetCurrentContext();
     mPrevState.drawSurface = mContext->mDisplay->egl->GetCurrentSurface(EGL_DRAW);
     mPrevState.readSurface = mContext->mDisplay->egl->GetCurrentSurface(EGL_READ);

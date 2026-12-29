@@ -80,6 +80,7 @@ class ContextEGL : NonMovable {
     void DeprecatedMakeCurrent();
 
     struct ContextState {
+        EGLDisplay display = EGL_NO_DISPLAY;
         EGLContext context = EGL_NO_CONTEXT;
         EGLSurface drawSurface = EGL_NO_SURFACE;
         EGLSurface readSurface = EGL_NO_SURFACE;

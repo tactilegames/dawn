@@ -494,6 +494,11 @@ void Device::DeferDeleteFramebuffer(GLuint handle) {
     }
 }
 
+bool Device::HasDeferredDeletions() const {
+    return mDeferredDeleteTextures.Use([](auto deferred) { return !deferred->empty(); }) ||
+           mDeferredDeleteFramebuffers.Use([](auto deferred) { return !deferred->empty(); });
+}
+
 void Device::DrainDeferredDeletions(const OpenGLFunctions& gl) {
     std::vector<GLuint> textures;
     mDeferredDeleteTextures.Use([&](auto deferred) { std::swap(textures, *deferred); });
@@ -505,16 +510,17 @@ void Device::DrainDeferredDeletions(const OpenGLFunctions& gl) {
     if (!framebuffers.empty()) {
         gl.DeleteFramebuffers(static_cast<GLsizei>(framebuffers.size()), framebuffers.data());
     }
+    // A passive serial check may drain the lists before Tick submits the pending fence.
+    if ((!textures.empty() || !framebuffers.empty()) && !IsLost()) {
+        MarkGLUsed(ExecutionQueueBase::SubmitMode::Normal);
+    }
 }
 
 MaybeError Device::FlushPendingGLCommands() {
     std::vector<GLWorkFunc> workList;
     mPendingGLWorkList.Use([&](auto pendingList) { std::swap(workList, *pendingList); });
-    bool hasDeferredDeletes =
-        mDeferredDeleteTextures.Use([](auto deferred) { return !deferred->empty(); }) ||
-        mDeferredDeleteFramebuffers.Use([](auto deferred) { return !deferred->empty(); });
 
-    if (workList.empty() && !hasDeferredDeletes) {
+    if (workList.empty() && !HasDeferredDeletions()) {
         return {};
     }
 
@@ -549,10 +555,7 @@ MaybeError Device::CopyFromStagingToTextureImpl(BufferBase* source,
 void Device::DestroyImpl(DestroyReason reason) {
     DAWN_ASSERT(GetState() == State::Disconnected);
 
-    bool hasDeferredDeletes =
-        mDeferredDeleteTextures.Use([](auto deferred) { return !deferred->empty(); }) ||
-        mDeferredDeleteFramebuffers.Use([](auto deferred) { return !deferred->empty(); });
-    if (hasDeferredDeletes && mContext != nullptr) {
+    if (mContext != nullptr && HasDeferredDeletions()) {
         ResultOrError<ContextEGL::ScopedMakeCurrent> maybeContext = mContext->MakeCurrent();
         if (maybeContext.IsSuccess()) {
             ContextEGL::ScopedMakeCurrent scopedCurrentContext = maybeContext.AcquireSuccess();

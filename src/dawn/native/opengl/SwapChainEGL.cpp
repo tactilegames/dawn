@@ -408,8 +408,9 @@ void SwapChainEGL::DetachFromSurfaceImpl() {
     if (mEGLSurface != EGL_NO_SURFACE) {
         Device* device = ToBackend(GetDevice());
         const EGLFunctions& egl = device->GetEGL(false);
-        if (egl.GetCurrentSurface(EGL_DRAW) == mEGLSurface ||
-            egl.GetCurrentSurface(EGL_READ) == mEGLSurface) {
+        if (egl.GetCurrentDisplay() == device->GetEGLDisplay() &&
+            (egl.GetCurrentSurface(EGL_DRAW) == mEGLSurface ||
+             egl.GetCurrentSurface(EGL_READ) == mEGLSurface)) {
             egl.MakeCurrent(device->GetEGLDisplay(), EGL_NO_SURFACE, EGL_NO_SURFACE,
                             EGL_NO_CONTEXT);
         }
@@ -418,20 +419,12 @@ void SwapChainEGL::DetachFromSurfaceImpl() {
     }
 
     DeleteBlitFramebuffer();
-    if (!mFrameInWindow && (mStorage[0] != nullptr || mStorage[1] != nullptr)) {
-        Device* device = ToBackend(GetDevice());
-        ResultOrError<ContextEGL::ScopedMakeCurrent> maybeContext =
-            device->GetContext()->MakeCurrent();
-        if (maybeContext.IsError()) {
-            [[maybe_unused]] auto ignored = maybeContext.AcquireError();
-            AbandonFrameTexturesWithoutContext();
-            return;
-        }
-        ContextEGL::ScopedMakeCurrent scopedCurrentContext = maybeContext.AcquireSuccess();
-        ReleaseFrameTextures();
-        MaybeError endErr = scopedCurrentContext.End();
-        if (endErr.IsError()) {
-            [[maybe_unused]] auto ignored = endErr.AcquireError();
+    if (mStorage[0] != nullptr || mStorage[1] != nullptr) {
+        // Direct device destruction skips PrepareForRecycling. Drain queued creation and
+        // uploads before inline deletion under the current context, just as on Unconfigure.
+        MaybeError retired = RetireFallbackStorage();
+        if (retired.IsError()) {
+            [[maybe_unused]] auto ignored = retired.AcquireError();
         }
         return;
     }

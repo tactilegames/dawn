@@ -67,7 +67,7 @@ class SwapChainEGL final : public SwapChainBase {
     size_t mNextStorage = 0;
     bool mWindowHasDepthStencil = false;
 
-    // Deletes the blit framebuffer, if any, on the device's GL queue.
+    // Retire the blit framebuffer independently of fallible queued work.
     void DeleteBlitFramebuffer();
     void ReleaseFrameTextures();
     void AbandonFrameTexturesWithoutContext();

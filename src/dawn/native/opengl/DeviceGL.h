@@ -173,10 +173,10 @@ class Device final : public DeviceBase {
     // Flush any pending GL commands enqueued via EnqueueGL().
     MaybeError FlushPendingGLCommands();
 
-    // Queue GL texture/framebuffer handles whose owner was destroyed while the EGL context could
-    // not be made current; drained on the next successful MakeCurrent() or guarded device teardown.
+    // Keep abandoned textures and retired blit framebuffers outside fallible command batches.
     void DeferDeleteTexture(GLuint handle);
     void DeferDeleteFramebuffer(GLuint handle);
+    bool HasDeferredDeletions() const;
     void DrainDeferredDeletions(const OpenGLFunctions& gl);
 
     // Shortcut for EnqueueGL + FlushPendingGLCommands.

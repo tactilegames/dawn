@@ -232,7 +232,7 @@ ResultOrError<ExecutionSerial> Queue::WaitForQueueSerialImpl(ExecutionSerial wai
 }
 
 MaybeError Queue::SubmitFenceSync() {
-    if (!mHasPendingUnsignaledCommands) {
+    if (!HasPendingCommands()) {
         return {};
     }
     Device* device = ToBackend(GetDevice());
@@ -306,7 +306,9 @@ ResultOrError<Ref<SharedFence>> Queue::GetOrCreateSharedFence(ExecutionSerial la
 }
 
 bool Queue::HasPendingCommands() const {
-    return mHasPendingUnsignaledCommands;
+    // A recycled surface can detach outside the owning device lock. Observe the protected
+    // lists here instead of writing the queue's fence flag from that thread.
+    return mHasPendingUnsignaledCommands || ToBackend(GetDevice())->HasDeferredDeletions();
 }
 
 MaybeError Queue::SubmitPendingCommandsImpl() {

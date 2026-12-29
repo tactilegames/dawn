@@ -516,6 +516,10 @@ MaybeError Surface::Configure(const SurfaceConfiguration* configIn) {
 
         if (mSwapChain && maybeNewSwapChain.IsSuccess()) {
             mSwapChain->DetachFromSurface();
+        } else if (mSwapChain && !mSwapChain->IsAttached()) {
+            // Backend creation can fail after detaching the old window. Only an attached
+            // swapchain can still serve frames after a failed Configure.
+            mSwapChain = nullptr;
         }
         DAWN_TRY_ASSIGN(mSwapChain, std::move(maybeNewSwapChain));
 
