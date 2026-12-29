@@ -495,6 +495,42 @@ TEST_P(SharedTextureMemoryTests, ProtectedUnsupported) {
                             testing::HasSubstr("Unsupported AHardwareBuffer usage"));
 }
 
+class DeferredSharedTextureMemoryTests : public SharedTextureMemoryTests {};
+
+TEST_P(DeferredSharedTextureMemoryTests, EndAccessFlushesFullWriteTexture) {
+    auto memory = GetParam().mBackend->CreateSharedTextureMemory(device, GetParam().mLayerCount);
+    auto texture = memory.CreateTexture();
+    wgpu::SharedTextureMemoryBeginAccessDescriptor begin{};
+    begin.initialized = false;
+    ASSERT_EQ(memory.BeginAccess(texture, &begin), wgpu::Status::Success);
+    WriteFourColorsToRGBA8Texture(device, texture);
+
+    // EndAccess must publish the write without an intervening submission.
+    wgpu::SharedTextureMemoryEndAccessState written{};
+    ASSERT_EQ(memory.EndAccess(texture, &written), wgpu::Status::Success);
+    EXPECT_TRUE(written.initialized);
+    EXPECT_EQ(written.fenceCount, 1u);
+
+    begin.initialized = written.initialized;
+    begin.fenceCount = written.fenceCount;
+    begin.fences = written.fences;
+    begin.signaledValueCount = written.signaledValueCount;
+    begin.signaledValues = written.signaledValues;
+    ASSERT_EQ(memory.BeginAccess(texture, &begin), wgpu::Status::Success);
+    auto [commands, target] = MakeCheckBySamplingCommandBuffer(device, texture);
+    queue.Submit(1, &commands);
+    wgpu::SharedTextureMemoryEndAccessState read{};
+    ASSERT_EQ(memory.EndAccess(texture, &read), wgpu::Status::Success);
+    CheckFourColors(device, texture.GetFormat(), target);
+}
+
+DAWN_INSTANTIATE_PREFIXED_TEST_P(
+    OpenGLES_EGLSync,
+    DeferredSharedTextureMemoryTests,
+    {OpenGLESBackend({"gl_defer"})},
+    {SharedTextureMemoryTestAndroidEGLSyncOpenGLESBackend::GetInstance()},
+    {1});
+
 DAWN_INSTANTIATE_PREFIXED_TEST_P(Vulkan,
                                  SharedTextureMemoryNoFeatureTests,
                                  {VulkanBackend()},

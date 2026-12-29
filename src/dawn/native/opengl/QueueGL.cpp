@@ -170,6 +170,11 @@ MaybeError Queue::WriteTextureImpl(const TexelCopyTextureInfo& destination,
     bool complete = IsCompleteSubresourceCopiedTo(destination.texture, writeSizePixel,
                                                   destination.mipLevel, destination.aspect);
 
+    // Order incoming waits before the upload and let EndAccess flush its pending serial.
+    if (destination.texture->GetSharedResourceMemoryContents() != nullptr) {
+        DAWN_TRY(ToBackend(destination.texture)->SynchronizeTextureBeforeUse());
+    }
+
     return device->EnqueueGL(
         data,
         [complete, dest = Ref<Texture>(ToBackend(destination.texture)), range, textureCopy,
